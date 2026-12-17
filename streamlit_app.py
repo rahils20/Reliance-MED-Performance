@@ -12,7 +12,6 @@ import re
 import gzip
 import base64
 import pickle
-from calculator_tab import show_matrix_calculator
 from projection_engine import UtilityProjectionEngine
 from med_suite import render_med_suite
 

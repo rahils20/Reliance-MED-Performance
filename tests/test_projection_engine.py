@@ -32,7 +32,7 @@ def test_carbonate_constants_25c():
 
 def test_default_water_is_balanced_and_co2_consistent():
     assert abs(pe.ion_balance(DEF)[2]) < 0.05
-    assert pe.co2_from_alkalinity(DEF['HCO3'], 7.5, 25) == pytest.approx(DEF['CO2'], abs=0.2)
+    assert pe.co2_from_alkalinity(DEF['HCO3'], 7.5, 25, ions=DEF) == pytest.approx(DEF['CO2'], abs=0.2)
 
 
 @pytest.mark.parametrize("ions,ph,t,rec,expected", [
@@ -136,3 +136,91 @@ def test_docx_report_builds():  # [B6]
                 rejection_pct=99.0, feed_flow=10, temp_c=25, membrane_type="BWRO", feed_ph=7.5, entered_ions=DEF)
     data = pe.build_docx_report(p, meta)
     assert data[:2] == b"PK" and len(data) > 10000
+
+
+# ---------------------------------------------------------------- v2.1.0 (17 Dec 2026)
+HARD_B = {**DEF, 'Ca': 200, 'HCO3': 400, 'SO4': 300, 'Cl': 400}
+BRACKISH_6K = {**DEF, 'Ca': 300, 'Mg': 150, 'Na': 1500, 'HCO3': 300, 'Cl': 2600, 'SO4': 1200}
+
+
+@pytest.mark.parametrize("ions,ph,t,phreeqc_mgL", [
+    (DEF, 7.5, 25, 10.3), (HARD_B, 7.8, 30, 7.6), (BRACKISH_6K, 7.4, 28, 13.0)])
+def test_co2_matches_phreeqc(ions, ph, t, phreeqc_mgL):  # [C1]
+    w = pe.balance_ions(ions)[0]
+    assert pe.co2_from_alkalinity(w['HCO3'], ph, t, ions=w) == pytest.approx(phreeqc_mgL, rel=0.05)
+
+
+@pytest.mark.parametrize("ions,ph,t,target,phreeqc_mgL", [
+    # PHREEQC 3 (phreeqc.dat): H2SO4 titration of the same water, as 98 % acid
+    (DEF, 7.5, 25, 7.0, 22.8), (DEF, 7.5, 25, 6.5, 68.9),
+    (HARD_B, 7.8, 30, 7.3, 21.8), (HARD_B, 7.8, 30, 6.8, 67.8),
+    (BRACKISH_6K, 7.4, 28, 6.9, 28.8), (BRACKISH_6K, 7.4, 28, 6.4, 85.9)])
+def test_acid_dose_matches_phreeqc(ions, ph, t, target, phreeqc_mgL):  # [C1]
+    w = pe.balance_ions(ions)[0]
+    dose = pe.calculate_acid_chemistry(ph, target, w['HCO3'], t, ions=w)[2]
+    assert dose == pytest.approx(phreeqc_mgL, rel=0.03)
+
+
+@pytest.mark.parametrize("ions,ph,t,rec,phreeqc_ph", [
+    (DEF, 7.5, 25, 75, 8.00), (HARD_B, 7.8, 30, 80, 8.37), (BRACKISH_6K, 7.4, 28, 70, 7.85)])
+def test_concentrate_ph_matches_phreeqc(ions, ph, t, rec, phreeqc_ph):  # [C1]
+    w = pe.balance_ions(ions)[0]
+    _p, conc, cf = pe.stream_concentrations(w, rec, 99.0)
+    assert pe.concentrate_ph(ph, w, conc, cf, t) == pytest.approx(phreeqc_ph, abs=0.05)
+
+
+def test_capacity_is_bounded_by_product_limit():  # [C2]
+    for name, recipe in pe.FORMULATIONS.items():
+        lim = pe.PRODUCT_LIMITS[name]
+        caps = [pe.product_capacity(name, recipe, "LSI", d) for d in (1, 2, 4, 6, 8)]
+        assert all(b >= a for a, b in zip(caps, caps[1:])), name          # rises with dose
+        assert caps[-1] < lim["LSI"], name                                  # never above the limit
+    # low dose keeps the k-factor calibration (R 6196 at 2 ppm: unbounded model gives 1.33)
+    r = pe.FORMULATIONS["Kem Watreat R 6196"]
+    assert pe.product_capacity("Kem Watreat R 6196", r, "LSI", 2) == pytest.approx(1.33, abs=0.03)
+
+
+def test_polymer_only_products_stay_weak_on_caco3():  # [C3]
+    for name in ("Kem Watreat R 824", "Kem Watreat R 246"):
+        assert pe.product_capacity(name, pe.FORMULATIONS[name], "LSI", 8) < 1.25
+
+
+def test_homopolymer_wins_pure_gypsum_low_lsi_water():  # [C3]
+    w = pe.balance_ions({**DEF, 'Ca': 300, 'SO4': 900, 'HCO3': 15, 'Cl': 400, 'Na': 300})[0]
+    p = pe.run_projection(w, 10, 25, 75, 99.0, 6.8, 6.0)
+    assert p["successes"][0]["Product"] == "Kem Watreat R 824"
+
+
+def test_calcium_tolerance_order():  # [C3]
+    f = {i: pe.calcium_tolerance_factor(i, 1200, 8.0) for i in ("atmp", "hedp", "homopolymer", "pma", "detmpa", "pbtc")}
+    assert f["atmp"] < f["hedp"] < f["homopolymer"] < f["pma"] < f["detmpa"] == f["pbtc"] == 1.0
+    assert pe.calcium_tolerance_factor("atmp", 1200, 7.0) > f["atmp"]      # more tolerant at lower pH
+
+
+def test_po4_basis_converted_to_acid():  # [C4]
+    r = pe.active_recipe(pe.FORMULATIONS["Kem Watreat R 170"])
+    assert r["pbtc"] == pytest.approx(0.0054 * 2.844, rel=1e-3)
+    assert r["detmpa"] == pytest.approx(0.135)
+
+
+def test_acid_optimiser_adds_acid_until_a_product_is_viable():  # [C2]
+    w = pe.balance_ions({**DEF, 'Ca': 200, 'HCO3': 400, 'SO4': 300, 'Ba': 0.1, 'Sr': 2.0, 'SiO2': 30, 'Cl': 400})[0]
+    p = pe.run_projection(w, 10, 30, 80, 99.0, 7.8, 6.0)
+    assert p["successes"], "hard water at 80% must get a product"
+    assert any("beyond the index target" in x for x in p["warnings"])
+
+
+def test_acid_optimiser_does_not_waste_acid_on_silica():  # [C2]
+    w = pe.balance_ions({**DEF, 'Ca': 40, 'Mg': 30, 'SiO2': 60, 'HCO3': 180, 'SO4': 100, 'Cl': 250, 'Na': 200})[0]
+    p = pe.run_projection(w, 10, 35, 80, 99.0, 8.6, 6.0)
+    assert not p["successes"]
+    assert p["treated_ph"] >= 8.3          # least acid that meets the LSI target, not driven down for silica
+
+
+def test_placeholder_label_switch():  # [C5]
+    assert pe._limit_label() == "Product max (placeholder)"
+    pe.PRODUCT_LIMITS_ARE_PLACEHOLDERS = False
+    try:
+        assert pe._limit_label() == "Product max"
+    finally:
+        pe.PRODUCT_LIMITS_ARE_PLACEHOLDERS = True

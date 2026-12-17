@@ -1,9 +1,19 @@
+"""RETIRED (17 Dec 2026) - do not use for product limits.
+
+This "Formulation Calculator v5" is not used anywhere in the app, and its coefficients contradict both
+projection_engine.py and the scale-inhibitor literature (for example it states that BaSO4 is "exclusively
+handled by PMA and PBTC", whereas DETMPA is the strongest barium inhibitor and PBTC one of the weakest, and
+it ranks ATMP last for CaCO3). Product limits and dose response now live in projection_engine.py
+(K_FACTORS, PRODUCT_LIMITS, product_capacity). The file is kept only for reference.
+"""
 import streamlit as st
 import pandas as pd
 import math
 import io
 
 def show_matrix_calculator():
+    st.error("This calculator is retired: its coefficients contradict the RO projection engine and the "
+             "scale-inhibitor literature. Use the RO Projection Engine (projection_engine.py) instead.")
     st.header("Proprietary Formulation Calculator v5 (Thermodynamic Kinetic Model)")
     st.markdown("""
     This engine utilizes **Langmuir adsorption approximations**, **steric dispersion models**, 
