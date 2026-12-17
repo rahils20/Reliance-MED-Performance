@@ -1,0 +1,1256 @@
+<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>RO Engine v2.1.0 Change Guide</title><style>
+body{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;max-width:1100px;margin:0 auto;padding:16px;color:#1B2A38;background:#fff;line-height:1.45}
+h1{font-size:26px;margin:8px 0 4px} h2{font-size:20px;margin-top:34px;border-bottom:2px solid #0072FF;padding-bottom:4px}
+h3{font-size:16px;margin:22px 0 6px} code{background:#EEF4FA;padding:1px 4px;border-radius:3px;font-size:90%}
+.sub{color:#5A6B7B} .box{background:#EAF6FF;border-left:4px solid #0072FF;padding:10px 14px;margin:12px 0}
+.warn{background:#FFF4E5;border-left:4px solid #D9822B;padding:10px 14px;margin:12px 0}
+.item{border:1px solid #D6E2EC;border-radius:6px;padding:10px 14px;margin:12px 0}
+.tag{display:inline-block;font-size:12px;font-weight:600;padding:1px 7px;border-radius:10px;margin-left:6px;color:#fff}
+.new{background:#1F7A4D} .chg{background:#B26A00}
+pre{background:#0F1720;color:#E6EDF3;padding:10px;border-radius:6px;overflow-x:auto;font-size:12.5px;line-height:1.35}
+pre .add{color:#7EE787;display:block} pre .del{color:#FF9492;display:block} pre .hunk{color:#79C0FF;display:block} pre .ctx{display:block;color:#C9D1D9}
+details summary{cursor:pointer;color:#0072FF;margin:6px 0} table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{border:1px solid #D6E2EC;padding:5px 7px;vertical-align:top;text-align:left} th{background:#EAF6FF}
+.toc a{color:#0072FF;text-decoration:none} .toc li{margin:2px 0}
+@media (max-width:700px){body{padding:10px} pre{font-size:11px}}
+</style></head><body>
+<h1>RO Projection Engine v2.0.0 &rarr; v2.1.0: code change guide for Chembond Flux</h1>
+<p class='sub'>17 December 2026 &middot; Source: <code>projection_engine.py</code> v2.1.0 (GitHub rahils20/Reliance-MED-Performance, branch claude/sleepy-pascal-ms92ho, commit ae71be0). Every code block below is generated from the real v2.0.0 and v2.1.0 files. A complete unified diff (<code>projection_engine_v2.0.0_to_v2.1.0.diff</code>) is supplied alongside for anyone who prefers git; it applies cleanly to an unmodified v2.0.0 file.</p>
+<div class='box'><b>How to use this guide.</b> Your Flux code is a port of v2.0.0 with your own additions, so do not replace the whole file. Go through Part A item by item: search your code for the text under <i>Find</i>, check the highlighted lines (green = add, red = remove), and either apply those lines or replace the whole function with the full v2.1.0 version (click <i>Show full v2.1.0 code</i>). Items marked NEW do not exist yet: paste them where the guide says. Part B covers your screens and report (behaviour, not Streamlit code). Part C lists what must stay as you built it. Part D gives values to check your result against.</div>
+<h2 id='summary'>What changes and why</h2><ul><li><b>C1 - Carbonate chemistry.</b> Dissolved CO2, acid dose and concentrate pH now use activity coefficients, Ca/Mg ion pairs and carbonate. Checked against PHREEQC: acid dose within 2 % (v2.0.0 over-dosed by up to 25 %), concentrate pH within 0.05.</li><li><b>C2 - Bounded dose response.</b> A product's capacity rises with dose but levels off at its maximum limit (v2.0.0 grew without limit, e.g. LSI 4.4 at 8 ppm). The acid optimiser adds extra acid only when that is what stops every product working, and never for silica or barium.</li><li><b>C3 - Homopolymer and calcium tolerance.</b> Homopolymer gypsum factor restored to the literature level; the old 0.25 penalty (which never changed a result) replaced by an explicit calcium-tolerance check for ATMP, HEDP, homopolymer, PMA and DETMPA (PLACEHOLDER thresholds).</li><li><b>C4 - Raw-material basis.</b> The sheet's '% active' values are used exactly as written; HEDP, ATMP and PBTC are converted from PO4 to acid basis.</li><li><b>C5 - Placeholder switch.</b> One setting removes the word 'placeholder' once Chembond confirms the limits.</li></ul>
+<div class='toc'><b>Contents</b><ol>
+<li><a href='#A1'>Part A1: Version and default water</a></li>
+<li><a href='#A2'>Part A2: Raw-material data</a></li>
+<li><a href='#A3'>Part A3: Carbonate chemistry: CO2, acid dose, concentrate pH</a></li>
+<li><a href='#A4'>Part A4: Antiscalant dose model and product selection</a></li>
+<li><a href='#A5'>Part A5: Report text</a></li>
+<li><a href='#B'>Part B: screens and report</a></li><li><a href='#C'>Part C: keep as you built it</a></li><li><a href='#D'>Part D: check your result</a></li><li><a href='#E'>Part E: still needed from Chembond</a></li></ol></div>
+<h2 id='A'>Part A: calculation code (copy exactly)</h2><p>Work through the items in order: later items call functions added earlier. If your backend has renamed a function, search for a distinctive line from the highlighted code instead.</p>
+<h3 id='A1'>A1. Version and default water <span class='sub'>(C1)</span></h3>
+<div class='item'>
+<b><code>ENGINE_VERSION</code></b><span class='tag chg'>CHANGED</span>
+<p>Version string shown on screen and printed in reports.</p>
+<p><b>Find:</b> <code>ENGINE_VERSION =</code></p>
+<pre><span class="hunk">@@ -1 +1 @@</span>
+<span class="del">-ENGINE_VERSION = &quot;2.0.0 (2026-11-07)&quot;</span>
+<span class="add">+ENGINE_VERSION = &quot;2.1.0 (2026-12-17)&quot;</span></pre>
+<details><summary>Show full v2.1.0 code of ENGINE_VERSION</summary><pre>ENGINE_VERSION = &quot;2.1.0 (2026-12-17)&quot;</pre></details>
+</div>
+<div class='item'>
+<b><code>DEFAULT_IONS</code></b><span class='tag chg'>CHANGED</span>
+<p>Default CO2 changes from 12.8 to 10.5 mg/L so the default water passes the new, activity-corrected CO2 check. <b>Also change the CO2 default on your New Analysis form from 12.8 to 10.5.</b></p>
+<p><b>Find:</b> <code>DEFAULT_IONS =</code></p>
+<pre><span class="hunk">@@ -1,7 +1,7 @@</span>
+<span class="del">-# Default water - now ion-balanced (Cl 400 -&gt; 587.3 mg/L) and CO2 consistent with pH 7.5 (5 -&gt; 12.8)  [M6][M10]</span>
+<span class="add">+# Default water - ion-balanced (Cl 587.3 mg/L) and CO2 consistent with pH 7.5 (10.5 mg/L, v2.1 chemistry)  [M10][C1]</span>
+<span class="ctx"> DEFAULT_IONS = {</span>
+<span class="ctx">     &#x27;Ca&#x27;: 150.0, &#x27;Mg&#x27;: 50.0, &#x27;Na&#x27;: 300.0, &#x27;K&#x27;: 10.0, &#x27;NH4&#x27;: 0.0,</span>
+<span class="ctx">     &#x27;Ba&#x27;: 0.05, &#x27;Sr&#x27;: 1.2, &#x27;Fe&#x27;: 0.02, &#x27;Al&#x27;: 0.01,</span>
+<span class="ctx">     &#x27;HCO3&#x27;: 250.0, &#x27;Cl&#x27;: 587.3, &#x27;SO4&#x27;: 200.0, &#x27;F&#x27;: 0.5,</span>
+<span class="del">-    &#x27;NO3&#x27;: 5.0, &#x27;PO4&#x27;: 0.0, &#x27;CO3&#x27;: 0.0, &#x27;SiO2&#x27;: 15.0, &#x27;CO2&#x27;: 12.8,</span>
+<span class="add">+    &#x27;NO3&#x27;: 5.0, &#x27;PO4&#x27;: 0.0, &#x27;CO3&#x27;: 0.0, &#x27;SiO2&#x27;: 15.0, &#x27;CO2&#x27;: 10.5,</span>
+<span class="ctx"> }</span></pre>
+<details><summary>Show full v2.1.0 code of DEFAULT_IONS</summary><pre># Default water - ion-balanced (Cl 587.3 mg/L) and CO2 consistent with pH 7.5 (10.5 mg/L, v2.1 chemistry)  [M10][C1]
+DEFAULT_IONS = {
+    &#x27;Ca&#x27;: 150.0, &#x27;Mg&#x27;: 50.0, &#x27;Na&#x27;: 300.0, &#x27;K&#x27;: 10.0, &#x27;NH4&#x27;: 0.0,
+    &#x27;Ba&#x27;: 0.05, &#x27;Sr&#x27;: 1.2, &#x27;Fe&#x27;: 0.02, &#x27;Al&#x27;: 0.01,
+    &#x27;HCO3&#x27;: 250.0, &#x27;Cl&#x27;: 587.3, &#x27;SO4&#x27;: 200.0, &#x27;F&#x27;: 0.5,
+    &#x27;NO3&#x27;: 5.0, &#x27;PO4&#x27;: 0.0, &#x27;CO3&#x27;: 0.0, &#x27;SiO2&#x27;: 15.0, &#x27;CO2&#x27;: 10.5,
+}</pre></details>
+</div>
+<h3 id='A2'>A2. Raw-material data <span class='sub'>(C3, C4, C5, C2)</span></h3>
+<div class='item'>
+<b><code>K_FACTORS</code></b><span class='tag chg'>CHANGED</span>
+<p>Homopolymer gypsum (CaSO4) factor 1.5 &rarr; 3.0 (literature level). One number changes; all other factors are unchanged.</p>
+<p><b>Find:</b> <code>K_FACTORS =</code></p>
+<pre><span class="hunk">@@ -4,5 +4,5 @@</span>
+<span class="ctx">     &quot;hedp&quot;: _kf(2.65, 2.20, 0.80, 1.50, 0.0),</span>
+<span class="ctx">     &quot;atmp&quot;: _kf(2.80, 1.80, 1.00, 1.20, 0.0),</span>
+<span class="del">-    &quot;homopolymer&quot;: _kf(1.00, 1.50, 0.50, 0.50, 0.20),</span>
+<span class="add">+    &quot;homopolymer&quot;: _kf(1.00, 3.00, 0.50, 0.50, 0.20),   # gypsum 1.5 -&gt; 3.0 (literature)  [C3]</span>
+<span class="ctx">     &quot;copolymer&quot;: _kf(1.40, 2.80, 3.00, 1.80, 1.50),</span>
+<span class="ctx">     &quot;terpolymer&quot;: _kf(1.88, 2.50, 2.50, 2.00, 3.50),</span></pre>
+<details><summary>Show full v2.1.0 code of K_FACTORS</summary><pre>K_FACTORS = {
+    &quot;pbtc&quot;: _kf(3.50, 1.50, 0.50, 0.50, 0.0),
+    &quot;detmpa&quot;: _kf(2.20, 3.00, 4.50, 1.50, 0.0),
+    &quot;hedp&quot;: _kf(2.65, 2.20, 0.80, 1.50, 0.0),
+    &quot;atmp&quot;: _kf(2.80, 1.80, 1.00, 1.20, 0.0),
+    &quot;homopolymer&quot;: _kf(1.00, 3.00, 0.50, 0.50, 0.20),   # gypsum 1.5 -&gt; 3.0 (literature)  [C3]
+    &quot;copolymer&quot;: _kf(1.40, 2.80, 3.00, 1.80, 1.50),
+    &quot;terpolymer&quot;: _kf(1.88, 2.50, 2.50, 2.00, 3.50),
+    &quot;pma&quot;: _kf(2.50, 3.50, 1.50, 1.00, 0.0),
+    &quot;smbs&quot;: _kf(0.0, 0.0, 0.0, 0.0, 0.0),
+}</pre></details>
+</div>
+<div class='item'>
+<b><code>ACTIVE_BASIS</code></b><span class='tag new'>NEW</span>
+<p>Records the basis of each raw material on Chembond's product sheet.</p>
+<p><b>Where:</b> paste after <code>LIMIT_KEYS</code> (search for <code>LIMIT_KEYS =</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre># ---------------------------------------------------------------------------------------
+# RAW-MATERIAL BASIS  [C4]
+# FORMULATIONS hold the &quot;% active&quot; column of Chembond&#x27;s product sheet exactly as written. On that
+# sheet HEDP, ATMP and PBTC are expressed AS PO4, DETMPA as the acid, polymers as % solids. The
+# k-factors are per mg/L of active ACID, so phosphonates are converted: acid = PO4 x factor.
+# ---------------------------------------------------------------------------------------
+ACTIVE_BASIS = {&quot;hedp&quot;: &quot;PO4&quot;, &quot;atmp&quot;: &quot;PO4&quot;, &quot;pbtc&quot;: &quot;PO4&quot;, &quot;detmpa&quot;: &quot;acid&quot;, &quot;homopolymer&quot;: &quot;solids&quot;,
+                &quot;copolymer&quot;: &quot;solids&quot;, &quot;terpolymer&quot;: &quot;solids&quot;, &quot;pma&quot;: &quot;solids&quot;, &quot;smbs&quot;: &quot;as is&quot;}</pre>
+</div>
+<div class='item'>
+<b><code>PO4_TO_ACID</code></b><span class='tag new'>NEW</span>
+<p>HEDP, ATMP and PBTC on the sheet are 'as PO4'; the k-factors are per mg/L of acid. Factors 1.085 / 1.050 / 2.844.</p>
+<p><b>Where:</b> paste after <code>LIMIT_KEYS</code> (search for <code>LIMIT_KEYS =</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>PO4_TO_ACID = {&quot;hedp&quot;: 206.03 / (2 * 94.97),    # 1.085 (HEDP, 2 P per molecule)
+               &quot;atmp&quot;: 299.05 / (3 * 94.97),    # 1.050 (ATMP, 3 P per molecule)
+               &quot;pbtc&quot;: 270.13 / 94.97}          # 2.844 (PBTC, 1 P per molecule)</pre>
+</div>
+<div class='item'>
+<b><code>CALCIUM_TOLERANCE_MGL</code></b><span class='tag new'>NEW</span>
+<p>PLACEHOLDER calcium-tolerance thresholds (mg/L Ca in the concentrate at pH 8).</p>
+<p><b>Where:</b> paste after <code>LIMIT_KEYS</code> (search for <code>LIMIT_KEYS =</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre># ---------------------------------------------------------------------------------------
+# CALCIUM TOLERANCE  [C3]
+# !!! PLACEHOLDER VALUES - replace with Chembond calcium-tolerance test data.
+# Concentrate calcium (mg/L as Ca, at concentrate pH 8.0) above which the raw material starts to
+# lose effectiveness (calcium phosphonate / calcium polyacrylate precipitation). Literature order:
+# ATMP least tolerant &lt; HEDP &lt; homopolymer (PAA) &lt; PMA &lt; DETMPA; PBTC and the sulfonated co- and
+# terpolymers are treated as calcium tolerant (not limited). The threshold doubles for each pH unit
+# below 8 and halves for each unit above. Above it, effectiveness falls as threshold / Ca.
+# ---------------------------------------------------------------------------------------
+CALCIUM_TOLERANCE_MGL = {&quot;atmp&quot;: 500.0, &quot;hedp&quot;: 600.0, &quot;homopolymer&quot;: 700.0, &quot;pma&quot;: 900.0, &quot;detmpa&quot;: 1200.0}</pre>
+</div>
+<div class='item'>
+<b><code>PRODUCT_LIMITS_ARE_PLACEHOLDERS</code></b><span class='tag new'>NEW</span>
+<p>Switch: set to False once Chembond confirms the limits; the word 'placeholder' then disappears from screens and reports.</p>
+<p><b>Where:</b> paste after <code>LIMIT_KEYS</code> (search for <code>LIMIT_KEYS =</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre># Set to False once Chembond has confirmed PRODUCT_LIMITS and CALCIUM_TOLERANCE_MGL  [C5]
+PRODUCT_LIMITS_ARE_PLACEHOLDERS = True</pre>
+</div>
+<div class='item'>
+<b><code>CAPACITY_SHARPNESS</code></b><span class='tag new'>NEW</span>
+<p>How sharply a product's capacity levels off at its maximum limit (4).</p>
+<p><b>Where:</b> paste after <code>LIMIT_KEYS</code> (search for <code>LIMIT_KEYS =</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre># How sharply a product&#x27;s capacity levels off at its maximum limit  [C2]. Higher = closer to the
+# k-factor model until right at the limit. 4: capacity is ~84 % of the limit where the k-factor model
+# alone would reach the limit, and ~98 % at twice that.
+CAPACITY_SHARPNESS = 4</pre>
+</div>
+<h3 id='A3'>A3. Carbonate chemistry: CO2, acid dose, concentrate pH <span class='sub'>(C1)</span></h3>
+<div class='item'>
+<b><code>CARBONATE_PAIRS</code></b><span class='tag new'>NEW</span>
+<p>CaCO3 and MgCO3 ion-pair constants from phreeqc.dat.</p>
+<p><b>Where:</b> paste after <code>carbonate_constants</code> (search for <code>def carbonate_constants(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre># Carbonate ion pairs used by the acid / CO2 / concentrate-pH calculation (phreeqc.dat)  [C1]
+CARBONATE_PAIRS = [(&quot;Ca&quot;, 3.224, 3.545), (&quot;Mg&quot;, 2.98, 2.713)]   # M2+ + CO3-2 = MCO3 : log K, dH kcal</pre>
+</div>
+<div class='item'>
+<b><code>carbonate_factors</code></b><span class='tag new'>NEW</span>
+<p>Activity coefficient x free fraction of HCO3- and CO3-2 for a given water.</p>
+<p><b>Where:</b> paste after <code>carbonate_constants</code> (search for <code>def carbonate_constants(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def carbonate_factors(ions, temp_c):
+    &quot;&quot;&quot;(a1, a2) = log10(free fraction x activity coefficient) of HCO3- and CO3-2 in this water  [C1].
+    (0, 0) without an analysis (ideal solution, as in v2.0.0).&quot;&quot;&quot;
+    if not ions:
+        return 0.0, 0.0
+    sp = speciate(ions, temp_c)
+    lg = sp[&quot;log_gamma&quot;]
+    tot = sp[&quot;total&quot;].get(&#x27;HCO3&#x27;, 0.0)
+    a1 = (math.log10(sp[&quot;free&quot;][&#x27;HCO3&#x27;] / tot) if tot &gt; 0 else 0.0) + lg(1)
+    s = 1.0
+    for cat, logk, dh in CARBONATE_PAIRS:
+        m = sp[&quot;free&quot;].get(cat, 0.0)
+        if m &gt; 0:
+            s += 10 ** (vant_hoff(logk, dh, temp_c) + 2 * lg(2)) * m
+    return a1, lg(2) - math.log10(s)</pre>
+</div>
+<div class='item'>
+<b><code>carbonate_split</code></b><span class='tag new'>NEW</span>
+<p>Splits alkalinity into CO2, HCO3 and CO3 at a pH.</p>
+<p><b>Where:</b> paste after <code>carbonate_constants</code> (search for <code>def carbonate_constants(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def carbonate_split(alk_meq, pH, temp_c, factors=(0.0, 0.0)):
+    &quot;&quot;&quot;Split carbonate alkalinity (meq/L) at pH into (CO2, HCO3-total, CO3-total) in mmol/L  [C1].
+    HCO3/CO3 totals include their Ca/Mg ion pairs; activities via carbonate_factors().&quot;&quot;&quot;
+    if alk_meq &lt;= 0:
+        return 0.0, 0.0, 0.0
+    pK1, pK2, _pKs = carbonate_constants(temp_c)
+    a1, a2 = factors
+    r1 = 10 ** (pK1 + a1 - pH)            # CO2 / HCO3-total
+    r2 = 10 ** (pH - pK2 + a1 - a2)       # CO3-total / HCO3-total
+    hco3 = alk_meq / (1.0 + 2.0 * r2)
+    return r1 * hco3, hco3, r2 * hco3</pre>
+</div>
+<div class='item'>
+<b><code>alkalinity_meq</code></b><span class='tag new'>NEW</span>
+<p>Alkalinity from the analysis (HCO3 + 2 x CO3).</p>
+<p><b>Where:</b> paste after <code>carbonate_constants</code> (search for <code>def carbonate_constants(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def alkalinity_meq(ions):
+    &quot;&quot;&quot;Carbonate alkalinity (meq/L) from the analysis: HCO3 entered as alkalinity plus 2 x CO3.&quot;&quot;&quot;
+    return ions.get(&#x27;HCO3&#x27;, 0.0) / 61.02 + 2.0 * ions.get(&#x27;CO3&#x27;, 0.0) / 60.01</pre>
+</div>
+<div class='item'>
+<b><code>co2_from_alkalinity</code></b><span class='tag chg'>CHANGED</span>
+<p>Gains an optional <code>ions=</code> argument. With the analysis it uses activities (matches PHREEQC); without it, the v2.0.0 result is returned unchanged.</p>
+<p><b>Find:</b> <code>def co2_from_alkalinity(</code></p>
+<pre><span class="hunk">@@ -1,6 +1,10 @@</span>
+<span class="del">-def co2_from_alkalinity(hco3_mgL, pH, temp_c):</span>
+<span class="del">-    &quot;&quot;&quot;Dissolved CO2 (mg/L) in equilibrium with HCO3 at pH  [M6].&quot;&quot;&quot;</span>
+<span class="add">+def co2_from_alkalinity(hco3_mgL, pH, temp_c, ions=None):</span>
+<span class="add">+    &quot;&quot;&quot;Dissolved CO2 (mg/L) in equilibrium with the alkalinity at pH  [M6].</span>
+<span class="add">+    With the water analysis (ions): activity coefficients, ion pairs and carbonate included  [C1].&quot;&quot;&quot;</span>
+<span class="ctx">     if hco3_mgL &lt;= 0:</span>
+<span class="ctx">         return 0.0</span>
+<span class="del">-    pK1 = carbonate_constants(temp_c)[0]</span>
+<span class="del">-    return hco3_mgL / 61.02 * 10 ** (pK1 - pH) * 44.01</span>
+<span class="add">+    if not ions:</span>
+<span class="add">+        pK1 = carbonate_constants(temp_c)[0]</span>
+<span class="add">+        return hco3_mgL / 61.02 * 10 ** (pK1 - pH) * 44.01</span>
+<span class="add">+    alk = hco3_mgL / 61.02 + 2.0 * ions.get(&#x27;CO3&#x27;, 0.0) / 60.01</span>
+<span class="add">+    return carbonate_split(alk, pH, temp_c, carbonate_factors(ions, temp_c))[0] * 44.01</span></pre>
+<details><summary>Show full v2.1.0 code of co2_from_alkalinity</summary><pre>def co2_from_alkalinity(hco3_mgL, pH, temp_c, ions=None):
+    &quot;&quot;&quot;Dissolved CO2 (mg/L) in equilibrium with the alkalinity at pH  [M6].
+    With the water analysis (ions): activity coefficients, ion pairs and carbonate included  [C1].&quot;&quot;&quot;
+    if hco3_mgL &lt;= 0:
+        return 0.0
+    if not ions:
+        pK1 = carbonate_constants(temp_c)[0]
+        return hco3_mgL / 61.02 * 10 ** (pK1 - pH) * 44.01
+    alk = hco3_mgL / 61.02 + 2.0 * ions.get(&#x27;CO3&#x27;, 0.0) / 60.01
+    return carbonate_split(alk, pH, temp_c, carbonate_factors(ions, temp_c))[0] * 44.01</pre></details>
+</div>
+<div class='item'>
+<b><code>concentrate_ph</code></b><span class='tag new'>NEW</span>
+<p>Replaces 'feed pH + log10(CF)' everywhere. Concentrate pH now matches PHREEQC within 0.05.</p>
+<p><b>Where:</b> paste after <code>co2_from_alkalinity</code> (search for <code>def co2_from_alkalinity(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def concentrate_ph(feed_ph, feed_ions, conc_ions, cf, temp_c):
+    &quot;&quot;&quot;Concentrate pH  [C1]: CO2 passes the membrane, so the concentrate carries the feed&#x27;s dissolved CO2
+    with the concentrated alkalinity; pH is solved from the carbonate equilibrium with activity
+    corrections (ASTM D4582 approach). Falls back to feed pH + log10(CF) without alkalinity.&quot;&quot;&quot;
+    alk_f, alk_c = alkalinity_meq(feed_ions), alkalinity_meq(conc_ions)
+    if alk_f &lt;= 0 or alk_c &lt;= 0:
+        return feed_ph + math.log10(cf)
+    co2_f = carbonate_split(alk_f, feed_ph, temp_c, carbonate_factors(feed_ions, temp_c))[0]
+    fac_c = carbonate_factors(conc_ions, temp_c)
+    lo, hi = feed_ph - 1.0, feed_ph + 3.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if carbonate_split(alk_c, mid, temp_c, fac_c)[0] &gt; co2_f:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)</pre>
+</div>
+<div class='item'>
+<b><code>calculate_acid_chemistry</code></b><span class='tag chg'>CHANGED</span>
+<p>Gains an optional <code>ions=</code> argument. With the analysis the acid dose matches PHREEQC within 2 % (v2.0.0 was 1-25 % off). Without it, the v2.0.0 formula is used.</p>
+<p><b>Find:</b> <code>def calculate_acid_chemistry(</code></p>
+<pre><span class="hunk">@@ -1,13 +1,25 @@</span>
+<span class="del">-def calculate_acid_chemistry(raw_ph, target_ph, raw_hco3, temp_c, acid=&quot;H2SO4 (98%)&quot;):</span>
+<span class="add">+def calculate_acid_chemistry(raw_ph, target_ph, raw_hco3, temp_c, acid=&quot;H2SO4 (98%)&quot;, ions=None):</span>
+<span class="ctx">     &quot;&quot;&quot;Acid needed to move from raw_ph to target_ph.</span>
+<span class="del">-    Returns (target_hco3_mgL, anion_added_mgL, acid_dose_ppm_commercial).&quot;&quot;&quot;</span>
+<span class="add">+    With the water analysis (ions)  [C1]: total inorganic carbon is conserved and the alkalinity</span>
+<span class="add">+    (HCO3 + 2 CO3, with activity coefficients and Ca/Mg ion pairs) is titrated to the target pH.</span>
+<span class="add">+    Returns (target alkalinity as HCO3 mg/L, anion_added_mgL, acid_dose_ppm_commercial).&quot;&quot;&quot;</span>
+<span class="ctx">     if target_ph &gt;= raw_ph or raw_hco3 &lt;= 0:</span>
+<span class="ctx">         return raw_hco3, 0.0, 0.0</span>
+<span class="del">-    pK1 = carbonate_constants(temp_c)[0]</span>
+<span class="del">-    total_co2 = raw_hco3 * (1.0 + 10 ** (pK1 - raw_ph))  # as mg/L HCO3 equivalent</span>
+<span class="del">-    target_hco3 = total_co2 / (1.0 + 10 ** (pK1 - target_ph))</span>
+<span class="del">-    destroyed = max(0.0, raw_hco3 - target_hco3)</span>
+<span class="add">+    if ions:</span>
+<span class="add">+        fac = carbonate_factors(ions, temp_c)</span>
+<span class="add">+        alk_raw = raw_hco3 / 61.02 + 2.0 * ions.get(&#x27;CO3&#x27;, 0.0) / 60.01</span>
+<span class="add">+        ct = sum(carbonate_split(alk_raw, raw_ph, temp_c, fac))</span>
+<span class="add">+        pK1, pK2, _pKs = carbonate_constants(temp_c)</span>
+<span class="add">+        r1 = 10 ** (pK1 + fac[0] - target_ph)</span>
+<span class="add">+        r2 = 10 ** (target_ph - pK2 + fac[0] - fac[1])</span>
+<span class="add">+        alk_t = ct / (1.0 + r1 + r2) * (1.0 + 2.0 * r2)</span>
+<span class="add">+        target_hco3 = alk_t * 61.02</span>
+<span class="add">+        eq_destroyed = max(0.0, alk_raw - alk_t)</span>
+<span class="add">+    else:  # v2.0.0 ideal-solution formula, kept for callers without an analysis</span>
+<span class="add">+        pK1 = carbonate_constants(temp_c)[0]</span>
+<span class="add">+        total_co2 = raw_hco3 * (1.0 + 10 ** (pK1 - raw_ph))  # as mg/L HCO3 equivalent</span>
+<span class="add">+        target_hco3 = total_co2 / (1.0 + 10 ** (pK1 - target_ph))</span>
+<span class="add">+        eq_destroyed = max(0.0, raw_hco3 - target_hco3) / 61.02  # meq/L</span>
+<span class="ctx">     a = ACIDS[acid]</span>
+<span class="del">-    eq_destroyed = destroyed / 61.02  # meq/L</span>
+<span class="ctx">     acid_dose = eq_destroyed / a[&quot;eq_per_mol&quot;] * a[&quot;mw&quot;] / a[&quot;strength&quot;]</span>
+<span class="ctx">     anion_added = eq_destroyed / a[&quot;eq_per_mol&quot;] * a[&quot;anion_mw&quot;] if a[&quot;anion&quot;] == &quot;SO4&quot; else eq_destroyed * a[&quot;anion_mw&quot;]</span></pre>
+<details><summary>Show full v2.1.0 code of calculate_acid_chemistry</summary><pre>def calculate_acid_chemistry(raw_ph, target_ph, raw_hco3, temp_c, acid=&quot;H2SO4 (98%)&quot;, ions=None):
+    &quot;&quot;&quot;Acid needed to move from raw_ph to target_ph.
+    With the water analysis (ions)  [C1]: total inorganic carbon is conserved and the alkalinity
+    (HCO3 + 2 CO3, with activity coefficients and Ca/Mg ion pairs) is titrated to the target pH.
+    Returns (target alkalinity as HCO3 mg/L, anion_added_mgL, acid_dose_ppm_commercial).&quot;&quot;&quot;
+    if target_ph &gt;= raw_ph or raw_hco3 &lt;= 0:
+        return raw_hco3, 0.0, 0.0
+    if ions:
+        fac = carbonate_factors(ions, temp_c)
+        alk_raw = raw_hco3 / 61.02 + 2.0 * ions.get(&#x27;CO3&#x27;, 0.0) / 60.01
+        ct = sum(carbonate_split(alk_raw, raw_ph, temp_c, fac))
+        pK1, pK2, _pKs = carbonate_constants(temp_c)
+        r1 = 10 ** (pK1 + fac[0] - target_ph)
+        r2 = 10 ** (target_ph - pK2 + fac[0] - fac[1])
+        alk_t = ct / (1.0 + r1 + r2) * (1.0 + 2.0 * r2)
+        target_hco3 = alk_t * 61.02
+        eq_destroyed = max(0.0, alk_raw - alk_t)
+    else:  # v2.0.0 ideal-solution formula, kept for callers without an analysis
+        pK1 = carbonate_constants(temp_c)[0]
+        total_co2 = raw_hco3 * (1.0 + 10 ** (pK1 - raw_ph))  # as mg/L HCO3 equivalent
+        target_hco3 = total_co2 / (1.0 + 10 ** (pK1 - target_ph))
+        eq_destroyed = max(0.0, raw_hco3 - target_hco3) / 61.02  # meq/L
+    a = ACIDS[acid]
+    acid_dose = eq_destroyed / a[&quot;eq_per_mol&quot;] * a[&quot;mw&quot;] / a[&quot;strength&quot;]
+    anion_added = eq_destroyed / a[&quot;eq_per_mol&quot;] * a[&quot;anion_mw&quot;] if a[&quot;anion&quot;] == &quot;SO4&quot; else eq_destroyed * a[&quot;anion_mw&quot;]
+    return target_hco3, anion_added, acid_dose</pre></details>
+</div>
+<div class='item'>
+<b><code>apply_acid</code></b><span class='tag chg'>CHANGED</span>
+<p>Passes the analysis to the acid and CO2 calculations; carbonate is folded into the alkalinity once acid is dosed.</p>
+<p><b>Find:</b> <code>def apply_acid(</code></p>
+<pre><span class="hunk">@@ -1,10 +1,13 @@</span>
+<span class="ctx"> def apply_acid(feed_ions, feed_ph, target_ph, temp_c, acid):</span>
+<span class="ctx">     &quot;&quot;&quot;Treated-feed analysis after acid. CO2 recalculated at the treated pH (includes acid CO2).&quot;&quot;&quot;</span>
+<span class="del">-    adj_hco3, anion_add, dose = calculate_acid_chemistry(feed_ph, target_ph, feed_ions.get(&#x27;HCO3&#x27;, 0.0), temp_c, acid)</span>
+<span class="add">+    adj_hco3, anion_add, dose = calculate_acid_chemistry(feed_ph, target_ph, feed_ions.get(&#x27;HCO3&#x27;, 0.0), temp_c, acid,</span>
+<span class="add">+                                                         ions=feed_ions)</span>
+<span class="ctx">     out = dict(feed_ions)</span>
+<span class="ctx">     out[&#x27;HCO3&#x27;] = adj_hco3</span>
+<span class="add">+    if dose &gt; 0:</span>
+<span class="add">+        out[&#x27;CO3&#x27;] = 0.0          # carbonate alkalinity is folded into HCO3 (as alkalinity) after acid  [C1]</span>
+<span class="ctx">     an = ACIDS[acid][&quot;anion&quot;]</span>
+<span class="ctx">     out[an] = out.get(an, 0.0) + anion_add</span>
+<span class="ctx">     ph = min(target_ph, feed_ph)</span>
+<span class="del">-    out[&#x27;CO2&#x27;] = co2_from_alkalinity(adj_hco3, ph, temp_c)</span>
+<span class="add">+    out[&#x27;CO2&#x27;] = co2_from_alkalinity(adj_hco3, ph, temp_c, ions=out)</span>
+<span class="ctx">     return out, dose</span></pre>
+<details><summary>Show full v2.1.0 code of apply_acid</summary><pre>def apply_acid(feed_ions, feed_ph, target_ph, temp_c, acid):
+    &quot;&quot;&quot;Treated-feed analysis after acid. CO2 recalculated at the treated pH (includes acid CO2).&quot;&quot;&quot;
+    adj_hco3, anion_add, dose = calculate_acid_chemistry(feed_ph, target_ph, feed_ions.get(&#x27;HCO3&#x27;, 0.0), temp_c, acid,
+                                                         ions=feed_ions)
+    out = dict(feed_ions)
+    out[&#x27;HCO3&#x27;] = adj_hco3
+    if dose &gt; 0:
+        out[&#x27;CO3&#x27;] = 0.0          # carbonate alkalinity is folded into HCO3 (as alkalinity) after acid  [C1]
+    an = ACIDS[acid][&quot;anion&quot;]
+    out[an] = out.get(an, 0.0) + anion_add
+    ph = min(target_ph, feed_ph)
+    out[&#x27;CO2&#x27;] = co2_from_alkalinity(adj_hco3, ph, temp_c, ions=out)
+    return out, dose</pre></details>
+</div>
+<div class='item'>
+<b><code>calculate_scaling_indices</code></b><span class='tag chg'>CHANGED</span>
+<p>One line: the displayed calculated CO2 uses the analysis.</p>
+<p><b>Find:</b> <code>def calculate_scaling_indices(</code></p>
+<pre><span class="hunk">@@ -46,5 +46,5 @@</span>
+<span class="ctx">                 &quot;Si(OH)4&quot;: round(math.log10(r_si), 3) if r_si &gt; 1.0 else 0.0})</span>
+<span class="ctx">     res[&quot;SiO2&quot;] = res[&quot;Si(OH)4&quot;]</span>
+<span class="del">-    res[&quot;CO2_calc_mgL&quot;] = co2_from_alkalinity(ions.get(&#x27;HCO3&#x27;, 0.0), pH, temp_c)</span>
+<span class="add">+    res[&quot;CO2_calc_mgL&quot;] = co2_from_alkalinity(ions.get(&#x27;HCO3&#x27;, 0.0), pH, temp_c, ions=ions)  # [C1]</span>
+<span class="ctx">     res[&quot;_speciation&quot;] = sp</span>
+<span class="ctx">     res[&quot;_pH&quot;] = pH</span></pre>
+<details><summary>Show full v2.1.0 code of calculate_scaling_indices</summary><pre>def calculate_scaling_indices(pH, temp_c, ions):
+    &quot;&quot;&quot;Scaling indices for one stream.
+    Keys kept from v1 where possible: LSI, SDSI, CaCO3, CaSO4, BaSO4, SrSO4, CaF2, Si(OH)4, SiO2
+    (positive SI, 0 when undersaturated - used by the heuristic dose model), Ratio_* (IAP/Ksp),
+    IAP_*, Ksp_*, Ionic_Strength. LSI/SDSI/CaCO3 are None when Ca or HCO3 is zero  [M3].&quot;&quot;&quot;
+    sp = speciate(ions, temp_c)
+    I = sp[&quot;I&quot;]
+    lg = sp[&quot;log_gamma&quot;]
+    tot, free = sp[&quot;total&quot;], sp[&quot;free&quot;]
+    res = {&quot;Ionic_Strength&quot;: round(I, 4), &quot;Ionic_Strength_raw&quot;: I}
+
+    # --- CaCO3: classic Langelier with total Ca and alkalinity  ---------------------------
+    pK1, pK2, pKs = carbonate_constants(temp_c)
+    m_ca, m_hco3 = tot.get(&#x27;Ca&#x27;, 0.0), tot.get(&#x27;HCO3&#x27;, 0.0)
+    if m_ca &gt; 0 and m_hco3 &gt; 0:
+        pHs = pK2 - pKs - math.log10(m_ca) - math.log10(m_hco3) - lg(2) - lg(1)
+        lsi = pH - pHs
+        sqI = math.sqrt(I)
+        k_sd = pK2 - pKs + (2.5 * sqI / (1 + 1.5 * sqI))
+        sdsi = pH - (-math.log10(m_ca) - math.log10(m_hco3) + k_sd)
+        res.update({&quot;LSI&quot;: round(lsi, 3), &quot;SDSI&quot;: round(sdsi, 3), &quot;CaCO3&quot;: round(lsi, 3)})
+    else:
+        res.update({&quot;LSI&quot;: None, &quot;SDSI&quot;: None, &quot;CaCO3&quot;: None})
+
+    # --- Sparingly soluble salts on free-ion activities  [M1][M2][M8] -----------------------
+    for salt, d in MINERALS.items():
+        ksp = 10 ** mineral_logk(salt, temp_c)
+        mc, ma = free.get(d[&quot;cat&quot;], 0.0), free.get(d[&quot;an&quot;], 0.0)
+        if mc &gt; 0 and ma &gt; 0:
+            zc, za = abs(ION_PROPS[d[&quot;cat&quot;]][&#x27;z&#x27;]), abs(ION_PROPS[d[&quot;an&quot;]][&#x27;z&#x27;])
+            iap = (10 ** lg(zc) * mc) * (10 ** lg(za) * ma) ** d[&quot;n&quot;]
+        else:
+            iap = 0.0
+        ratio = iap / ksp
+        res[f&quot;IAP_{salt}&quot;] = iap
+        res[f&quot;Ksp_{salt}&quot;] = ksp
+        res[f&quot;Ratio_{salt}&quot;] = ratio
+        res[f&quot;SIlog_{salt}&quot;] = math.log10(ratio) if ratio &gt; 0 else None
+        res[salt] = round(math.log10(ratio), 3) if ratio &gt; 1.0 else 0.0
+
+    # --- Amorphous silica  [M4] ------------------------------------------------------------
+    limit = silica_solubility_mgL(temp_c, pH)
+    sio2 = ions.get(&#x27;SiO2&#x27;, 0.0)
+    r_si = sio2 / limit if limit &gt; 0 else 0.0
+    res.update({&quot;SiO2_limit_mgL&quot;: limit, &quot;Ratio_SiOH4&quot;: r_si,
+                &quot;Si(OH)4&quot;: round(math.log10(r_si), 3) if r_si &gt; 1.0 else 0.0})
+    res[&quot;SiO2&quot;] = res[&quot;Si(OH)4&quot;]
+    res[&quot;CO2_calc_mgL&quot;] = co2_from_alkalinity(ions.get(&#x27;HCO3&#x27;, 0.0), pH, temp_c, ions=ions)  # [C1]
+    res[&quot;_speciation&quot;] = sp
+    res[&quot;_pH&quot;] = pH
+    res[&quot;_temp&quot;] = temp_c
+    return res</pre></details>
+</div>
+<div class='item'>
+<b><code>precipitable_mass_mgL</code></b><span class='tag chg'>CHANGED</span>
+<p>CaCO3 part only: uses the same bicarbonate activity (free fraction + activity coefficient).</p>
+<p><b>Find:</b> <code>def precipitable_mass_mgL(</code></p>
+<pre><span class="hunk">@@ -17,5 +17,6 @@</span>
+<span class="ctx">         ca, hco3 = sp[&quot;total&quot;][&#x27;Ca&#x27;], sp[&quot;total&quot;][&#x27;HCO3&#x27;]</span>
+<span class="ctx">         g1, g2 = lg(1), lg(2)</span>
+<span class="del">-        co2 = hco3 * 10 ** (g1 + pK1 - indices[&quot;_pH&quot;])          # CO2 consistent with the stream pH</span>
+<span class="add">+        adj = math.log10(sp[&quot;free&quot;][&#x27;HCO3&#x27;] / hco3) + g1            # bicarbonate activity  [C1]</span>
+<span class="add">+        co2 = hco3 * 10 ** (adj + pK1 - indices[&quot;_pH&quot;])          # CO2 consistent with the stream pH</span>
+<span class="ctx"> </span>
+<span class="ctx">         def lsi(x):</span>
+<span class="hunk">@@ -23,5 +24,5 @@</span>
+<span class="ctx">             if c &lt;= 0 or h &lt;= 0:</span>
+<span class="ctx">                 return -99.0</span>
+<span class="del">-            ph = pK1 + math.log10(h) + g1 - math.log10(d)</span>
+<span class="add">+            ph = pK1 + math.log10(h) + adj - math.log10(d)</span>
+<span class="ctx">             return ph - (pK2 - pKs - math.log10(c) - math.log10(h) - g2 - g1)</span>
+<span class="ctx">         lo, hi = 0.0, min(ca, hco3 / 2.0)</span></pre>
+<details><summary>Show full v2.1.0 code of precipitable_mass_mgL</summary><pre>def precipitable_mass_mgL(salt, ions, indices):
+    &quot;&quot;&quot;Worst-case mass (mg/L) that would precipitate to reach equilibrium  [M13].
+    Sulfates/CaF2: solved on free ions with constant free fractions and activity coefficients.
+    CaCO3: closed-system Langelier equilibrium (alkalinity consumed, CO2 released, pH falls).
+    Silica: concentration above the corrected solubility.&quot;&quot;&quot;
+    sp = indices[&quot;_speciation&quot;]
+    lg = sp[&quot;log_gamma&quot;]
+    temp_c = indices[&quot;_temp&quot;]
+    if salt == &quot;Si(OH)4&quot;:
+        return max(0.0, ions.get(&#x27;SiO2&#x27;, 0.0) - indices[&quot;SiO2_limit_mgL&quot;])
+    if salt == &quot;CaCO3&quot;:
+        # Closed system: Ca2+ + 2 HCO3- -&gt; CaCO3 + CO2 + H2O. Precipitation consumes alkalinity and
+        # releases CO2, so the pH falls as it proceeds; solve for the amount x that brings LSI to 0.
+        if indices.get(&quot;LSI&quot;) is None or indices[&quot;LSI&quot;] &lt;= 0:
+            return 0.0
+        pK1, pK2, pKs = carbonate_constants(temp_c)
+        ca, hco3 = sp[&quot;total&quot;][&#x27;Ca&#x27;], sp[&quot;total&quot;][&#x27;HCO3&#x27;]
+        g1, g2 = lg(1), lg(2)
+        adj = math.log10(sp[&quot;free&quot;][&#x27;HCO3&#x27;] / hco3) + g1            # bicarbonate activity  [C1]
+        co2 = hco3 * 10 ** (adj + pK1 - indices[&quot;_pH&quot;])          # CO2 consistent with the stream pH
+
+        def lsi(x):
+            c, h, d = ca - x, hco3 - 2 * x, co2 + x
+            if c &lt;= 0 or h &lt;= 0:
+                return -99.0
+            ph = pK1 + math.log10(h) + adj - math.log10(d)
+            return ph - (pK2 - pKs - math.log10(c) - math.log10(h) - g2 - g1)
+        lo, hi = 0.0, min(ca, hco3 / 2.0)
+        for _ in range(100):
+            mid = 0.5 * (lo + hi)
+            if lsi(mid) &gt; 0:
+                lo = mid
+            else:
+                hi = mid
+        return lo * 100.09 * 1000.0
+    d = MINERALS[salt]
+    if indices.get(f&quot;Ratio_{salt}&quot;, 0.0) &lt;= 1.0:
+        return 0.0
+    tc, ta = sp[&quot;total&quot;].get(d[&quot;cat&quot;], 0.0), sp[&quot;total&quot;].get(d[&quot;an&quot;], 0.0)
+    fc, fa = sp[&quot;free&quot;][d[&quot;cat&quot;]] / tc, sp[&quot;free&quot;][d[&quot;an&quot;]] / ta
+    zc, za = abs(ION_PROPS[d[&quot;cat&quot;]][&#x27;z&#x27;]), abs(ION_PROPS[d[&quot;an&quot;]][&#x27;z&#x27;])
+    ksp = indices[f&quot;Ksp_{salt}&quot;]
+    gc, ga = 10 ** lg(zc), 10 ** lg(za)
+    n = d[&quot;n&quot;]
+
+    def f(x):  # IAP(x) - Ksp, monotone decreasing in x
+        return gc * fc * (tc - x) * (ga * fa * (ta - n * x)) ** n - ksp
+    lo, hi = 0.0, min(tc, ta / n)
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if f(mid) &gt; 0:
+            lo = mid
+        else:
+            hi = mid
+    return lo * d[&quot;fw&quot;] * 1000.0</pre></details>
+</div>
+<h3 id='A4'>A4. Antiscalant dose model and product selection <span class='sub'>(C2, C3, C4)</span></h3>
+<div class='item'>
+<b><code>active_recipe</code></b><span class='tag new'>NEW</span>
+<p>Converts a sheet recipe to acid basis.</p>
+<p><b>Where:</b> paste after <code>precipitable_mass_table</code> (search for <code>def precipitable_mass_table(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def active_recipe(recipe):
+    &quot;&quot;&quot;Sheet &#x27;% active&#x27; (phosphonates as PO4) -&gt; fraction of active ACID per mg/L of product  [C4].&quot;&quot;&quot;
+    return {ing: pct * PO4_TO_ACID.get(ing, 1.0) for ing, pct in recipe.items()}</pre>
+</div>
+<div class='item'>
+<b><code>calcium_tolerance_factor</code></b><span class='tag new'>NEW</span>
+<p>Effectiveness multiplier for calcium-sensitive raw materials.</p>
+<p><b>Where:</b> paste after <code>precipitable_mass_table</code> (search for <code>def precipitable_mass_table(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def calcium_tolerance_factor(ingredient, ca_conc_mgL, conc_ph):
+    &quot;&quot;&quot;Effectiveness multiplier (0-1) for calcium-sensitive raw materials  [C3]. PLACEHOLDER thresholds.&quot;&quot;&quot;
+    t = CALCIUM_TOLERANCE_MGL.get(ingredient)
+    if t is None or ca_conc_mgL &lt;= 0:
+        return 1.0
+    t_ph = t * 2.0 ** (8.0 - conc_ph)
+    return min(1.0, t_ph / ca_conc_mgL)</pre>
+</div>
+<div class='item'>
+<b><code>_tolerance</code></b><span class='tag new'>NEW</span>
+<p>Helper.</p>
+<p><b>Where:</b> paste after <code>precipitable_mass_table</code> (search for <code>def precipitable_mass_table(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def _tolerance(recipe, ca_conc_mgL, conc_ph):
+    return {ing: calcium_tolerance_factor(ing, ca_conc_mgL, conc_ph) for ing in recipe}</pre>
+</div>
+<div class='item'>
+<b><code>_LSI_KEYS</code></b><span class='tag new'>NEW</span>
+<p>Helper constant.</p>
+<p><b>Where:</b> paste after <code>precipitable_mass_table</code> (search for <code>def precipitable_mass_table(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>_LSI_KEYS = (&quot;LSI&quot;, &quot;SDSI&quot;, &quot;CaCO3&quot;)</pre>
+</div>
+<div class='item'>
+<b><code>_dose_constant</code></b><span class='tag new'>NEW</span>
+<p>Helper.</p>
+<p><b>Where:</b> paste after <code>precipitable_mass_table</code> (search for <code>def precipitable_mass_table(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def _dose_constant(recipe_acid, salt, dose_ppm, tol):
+    return dose_ppm * sum(pct * K_FACTORS.get(ing, {}).get(salt, 0.0) * tol.get(ing, 1.0)
+                          for ing, pct in recipe_acid.items())</pre>
+</div>
+<div class='item'>
+<b><code>_is_pure_polymer</code></b><span class='tag new'>NEW</span>
+<p>Helper.</p>
+<p><b>Where:</b> paste after <code>precipitable_mass_table</code> (search for <code>def precipitable_mass_table(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def _is_pure_polymer(recipe):
+    return all(p in POLYMERS + [&quot;smbs&quot;] for p in recipe)</pre>
+</div>
+<div class='item'>
+<b><code>calculate_effective_scaling</code></b><span class='tag chg'>CHANGED</span>
+<p>Now only used for the Project X grid. The 0.25 mixed-salt penalty is removed (it never changed a result); acid basis and calcium tolerance added. Two new optional arguments.</p>
+<p><b>Find:</b> <code>def calculate_effective_scaling(</code></p>
+<pre><span class="hunk">@@ -1,22 +1,19 @@</span>
+<span class="del">-def calculate_effective_scaling(raw_data, recipe, dose_ppm):</span>
+<span class="del">-    &quot;&quot;&quot;Heuristic &#x27;effective SI&#x27; after antiscalant (unchanged model; needs calibration [M11]).</span>
+<span class="del">-    Used only for the dose response - limits are enforced separately by PRODUCT_LIMITS.&quot;&quot;&quot;</span>
+<span class="add">+def calculate_effective_scaling(raw_data, recipe, dose_ppm, ca_conc_mgL=0.0, conc_ph=8.0):</span>
+<span class="add">+    &quot;&quot;&quot;Heuristic &#x27;effective SI&#x27; after antiscalant - the k-factor model WITHOUT the product ceiling.</span>
+<span class="add">+    Used for the Project X grid; product selection uses product_capacity()  [C2].</span>
+<span class="add">+    v2.1: acid basis [C4], calcium tolerance [C3], 0.25 mixed-salt penalty removed [C3].&quot;&quot;&quot;</span>
+<span class="ctx">     effective = dict(raw_data)</span>
+<span class="ctx">     if not recipe:</span>
+<span class="ctx">         return effective</span>
+<span class="del">-    is_pure_polymer = all(p in POLYMERS + [&quot;smbs&quot;] for p in recipe)</span>
+<span class="del">-    secondary = sum(1 for s in [&quot;Ratio_CaSO4&quot;, &quot;Ratio_BaSO4&quot;, &quot;Ratio_SrSO4&quot;, &quot;Ratio_CaF2&quot;, &quot;Ratio_SiOH4&quot;]</span>
+<span class="del">-                    if raw_data.get(s, 0) &gt; 1.0)</span>
+<span class="del">-    high_lsi = (raw_data.get(&#x27;LSI&#x27;) or 0) &gt; 1.5</span>
+<span class="del">-    penalty = 0.25 if (is_pure_polymer and high_lsi and secondary &gt; 0) else 1.0</span>
+<span class="add">+    rec = active_recipe(recipe)</span>
+<span class="add">+    tol = _tolerance(recipe, ca_conc_mgL, conc_ph)</span>
+<span class="add">+    pure_polymer = _is_pure_polymer(recipe)</span>
+<span class="ctx">     for salt in _KF_SALTS:</span>
+<span class="ctx">         raw_si = effective.get(salt)</span>
+<span class="ctx">         if raw_si is None or raw_si &lt;= 0:</span>
+<span class="ctx">             continue</span>
+<span class="del">-        total_kd = sum(dose_ppm * pct * K_FACTORS.get(ing, {}).get(salt, 0.0) for ing, pct in recipe.items())</span>
+<span class="del">-        total_kd *= penalty</span>
+<span class="del">-        decay = math.exp(-total_kd / (raw_si ** 0.5))</span>
+<span class="del">-        if is_pure_polymer and salt in [&quot;LSI&quot;, &quot;SDSI&quot;, &quot;CaCO3&quot;]:</span>
+<span class="del">-            decay = max(decay, 0.40)</span>
+<span class="add">+        decay = math.exp(-_dose_constant(rec, salt, dose_ppm, tol) / (raw_si ** 0.5))</span>
+<span class="add">+        if pure_polymer and salt in _LSI_KEYS:</span>
+<span class="add">+            decay = max(decay, 0.40)  # polymer-only products: LSI ceiling ~1.25</span>
+<span class="ctx">         effective[salt] = round(raw_si * decay, 3)</span>
+<span class="ctx">     return effective</span></pre>
+<details><summary>Show full v2.1.0 code of calculate_effective_scaling</summary><pre>def calculate_effective_scaling(raw_data, recipe, dose_ppm, ca_conc_mgL=0.0, conc_ph=8.0):
+    &quot;&quot;&quot;Heuristic &#x27;effective SI&#x27; after antiscalant - the k-factor model WITHOUT the product ceiling.
+    Used for the Project X grid; product selection uses product_capacity()  [C2].
+    v2.1: acid basis [C4], calcium tolerance [C3], 0.25 mixed-salt penalty removed [C3].&quot;&quot;&quot;
+    effective = dict(raw_data)
+    if not recipe:
+        return effective
+    rec = active_recipe(recipe)
+    tol = _tolerance(recipe, ca_conc_mgL, conc_ph)
+    pure_polymer = _is_pure_polymer(recipe)
+    for salt in _KF_SALTS:
+        raw_si = effective.get(salt)
+        if raw_si is None or raw_si &lt;= 0:
+            continue
+        decay = math.exp(-_dose_constant(rec, salt, dose_ppm, tol) / (raw_si ** 0.5))
+        if pure_polymer and salt in _LSI_KEYS:
+            decay = max(decay, 0.40)  # polymer-only products: LSI ceiling ~1.25
+        effective[salt] = round(raw_si * decay, 3)
+    return effective</pre></details>
+</div>
+<div class='item'>
+<b><code>product_capacity</code></b><span class='tag new'>NEW</span>
+<p>The heart of the change: the highest concentrate index a product controls at a dose, rising with dose and levelling off at the product's maximum limit.</p>
+<p><b>Where:</b> paste after <code>calculate_effective_scaling</code> (search for <code>def calculate_effective_scaling(</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def product_capacity(product, recipe, salt, dose_ppm, ca_conc_mgL=0.0, conc_ph=8.0, limits_table=None):
+    &quot;&quot;&quot;Highest concentrate index the product can control at this dose  [C2].
+    salt: &quot;LSI&quot;/&quot;SDSI&quot; (index), &quot;CaSO4&quot; or &quot;Si(OH)4&quot; (log10 saturation ratio).
+    1) k-factor model: largest raw SI whose effective SI stays at or below the acceptance threshold
+       (0.5 for LSI/S&amp;DSI, 0.021 for salts);
+    2) bounded by the product maximum limit with a smooth ceiling (soft minimum):
+       capacity / (1 + (capacity / cap)^n)^(1/n), n = CAPACITY_SHARPNESS.
+       Well below the limit this equals the k-factor result; near the limit it levels off at the limit.&quot;&quot;&quot;
+    lim = (limits_table or PRODUCT_LIMITS).get(product, DEFAULT_PRODUCT_LIMITS)
+    if salt in _LSI_KEYS:
+        cap, thr, kf_salt = lim[&quot;LSI&quot;], 0.5, salt if salt in K_FACTORS[&quot;hedp&quot;] else &quot;LSI&quot;
+    elif salt == &quot;CaSO4&quot;:
+        cap, thr, kf_salt = math.log10(lim[&quot;CaSO4&quot;]), 0.021, &quot;CaSO4&quot;
+    else:
+        cap, thr, kf_salt = math.log10(lim[&quot;SiO2&quot;]), 0.021, &quot;Si(OH)4&quot;
+    rec = active_recipe(recipe)
+    K = _dose_constant(rec, kf_salt, dose_ppm, _tolerance(recipe, ca_conc_mgL, conc_ph))
+    floor = _is_pure_polymer(recipe) and salt in _LSI_KEYS
+
+    def eff(si):
+        d = math.exp(-K / math.sqrt(si))
+        return si * (max(d, 0.40) if floor else d)
+    lo, hi = 0.0, 50.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if eff(mid) &lt;= thr:
+            lo = mid
+        else:
+            hi = mid
+    if cap &lt;= 0:
+        return 0.0
+    n = CAPACITY_SHARPNESS
+    return lo / (1.0 + (lo / cap) ** n) ** (1.0 / n)</pre>
+</div>
+<div class='item'>
+<b><code>run_expert_simulation</code></b><span class='tag chg'>CHANGED</span>
+<p>Required dose = lowest dose whose capacity covers the concentrate. Result rows: key <code>'Effective LSI at dose'</code> is renamed <code>'LSI capacity at dose'</code> (or SDSI). Rejections gain a <code>'Blocking'</code> list (internal, do not display) and clearer reasons, e.g. 'Needs more than 8 ppm: at 8 ppm LSI 1.98 &gt; capacity 1.78'.</p>
+<p><b>Find:</b> <code>def run_expert_simulation(</code></p>
+<pre><span class="hunk">@@ -10,36 +10,58 @@</span>
+<span class="ctx">     sio2_mass = precipitable_mass_mgL(&quot;Si(OH)4&quot;, conc_ions, conc_indices)</span>
+<span class="ctx">     doses = [MIN_DOSE_PPM + i * DOSE_STEP_PPM for i in range(int((MAX_DOSE_PPM - MIN_DOSE_PPM) / DOSE_STEP_PPM) + 1)]</span>
+<span class="add">+    ca_conc = conc_ions.get(&#x27;Ca&#x27;, 0.0)</span>
+<span class="add">+    conc_ph = conc_indices.get(&quot;_pH&quot;, 8.0)</span>
+<span class="ctx">     for prod in names:</span>
+<span class="ctx">         recipe = formulations[prod]</span>
+<span class="del">-        failed = [f&quot;{p} {v:.2f} &gt; max {l:g}&quot; for p, v, l, ok in check_product_limits(prod, conc_indices, gov_key) if not ok]</span>
+<span class="del">-        if failed:</span>
+<span class="del">-            rejections.append({&quot;Product&quot;: prod, &quot;Reason&quot;: &quot;Exceeds product limits: &quot; + &quot;; &quot;.join(failed)})</span>
+<span class="add">+        over = [(p, v, l) for p, v, l, ok in check_product_limits(prod, conc_indices, gov_key) if not ok]</span>
+<span class="add">+        if over:</span>
+<span class="add">+            rejections.append({&quot;Product&quot;: prod, &quot;Blocking&quot;: [p for p, _v, _l in over],</span>
+<span class="add">+                               &quot;Reason&quot;: &quot;Exceeds product limits: &quot; + &quot;; &quot;.join(f&quot;{p} {v:.2f} &gt; max {l:g}&quot; for p, v, l in over)})</span>
+<span class="ctx">             continue</span>
+<span class="ctx">         has_polymer = any(p in recipe for p in POLYMERS)</span>
+<span class="ctx">         if not has_polymer and gov_val is not None and gov_val &gt; 2.5:</span>
+<span class="del">-            rejections.append({&quot;Product&quot;: prod, &quot;Reason&quot;: &quot;Phosphonate-only product at index &gt; 2.5 (calcium phosphonate risk)&quot;})</span>
+<span class="add">+            rejections.append({&quot;Product&quot;: prod, &quot;Blocking&quot;: [gov_key],</span>
+<span class="add">+                               &quot;Reason&quot;: &quot;Phosphonate-only product at index &gt; 2.5 (calcium phosphonate risk)&quot;})</span>
+<span class="ctx">             continue</span>
+<span class="ctx">         found = None</span>
+<span class="ctx">         for dose in doses:</span>
+<span class="del">-            eff = calculate_effective_scaling(conc_indices, recipe, dose)</span>
+<span class="del">-            if gov_val is not None and eff.get(gov_key, 0) &gt; 0.5:          # upper limit only  [B1]</span>
+<span class="add">+            # Bounded product capacity at this dose  [C2]; upper limits only  [B1]</span>
+<span class="add">+            if gov_val is not None and gov_val &gt; product_capacity(prod, recipe, gov_key, dose, ca_conc, conc_ph):</span>
+<span class="ctx">                 continue</span>
+<span class="ctx">             ok = True</span>
+<span class="ctx">             for salt, raw_mass in ((&quot;CaSO4&quot;, caso4_mass), (&quot;Si(OH)4&quot;, sio2_mass)):</span>
+<span class="del">-                raw_si, eff_si = conc_indices.get(salt, 0), eff.get(salt, 0)</span>
+<span class="del">-                if eff_si &gt; 0.021:</span>
+<span class="del">-                    residual = raw_mass * (eff_si / raw_si) if raw_si &gt; 0 else 0.0</span>
+<span class="add">+                raw_si = conc_indices.get(salt, 0)</span>
+<span class="add">+                if raw_si &lt;= 0:</span>
+<span class="add">+                    continue</span>
+<span class="add">+                cap_si = product_capacity(prod, recipe, salt, dose, ca_conc, conc_ph)</span>
+<span class="add">+                if raw_si &gt; cap_si:</span>
+<span class="add">+                    residual = raw_mass * (raw_si - cap_si) / raw_si   # uncontrolled share of the excess</span>
+<span class="ctx">                     if residual &gt; 0.5:</span>
+<span class="ctx">                         ok = False</span>
+<span class="ctx">                         break</span>
+<span class="ctx">             if ok:</span>
+<span class="del">-                found = (dose, eff)</span>
+<span class="add">+                found = dose</span>
+<span class="ctx">                 break</span>
+<span class="ctx">         if found is None:</span>
+<span class="del">-            rejections.append({&quot;Product&quot;: prod, &quot;Reason&quot;: f&quot;No dose up to {MAX_DOSE_PPM:g} ppm meets the dose-response criteria&quot;})</span>
+<span class="add">+            blocking, detail = [], []</span>
+<span class="add">+            if gov_val is not None:</span>
+<span class="add">+                c = product_capacity(prod, recipe, gov_key, MAX_DOSE_PPM, ca_conc, conc_ph)</span>
+<span class="add">+                if gov_val &gt; c:</span>
+<span class="add">+                    blocking.append(gov_key)</span>
+<span class="add">+                    detail.append(f&quot;{gov_key} {gov_val:.2f} &gt; capacity {c:.2f}&quot;)</span>
+<span class="add">+            for salt, raw_mass in ((&quot;CaSO4&quot;, caso4_mass), (&quot;Si(OH)4&quot;, sio2_mass)):</span>
+<span class="add">+                raw_si = conc_indices.get(salt, 0)</span>
+<span class="add">+                if raw_si &gt; 0:</span>
+<span class="add">+                    c = product_capacity(prod, recipe, salt, MAX_DOSE_PPM, ca_conc, conc_ph)</span>
+<span class="add">+                    if raw_si &gt; c and raw_mass * (raw_si - c) / raw_si &gt; 0.5:</span>
+<span class="add">+                        blocking.append(salt)</span>
+<span class="add">+                        detail.append(f&quot;{salt} ratio {10 ** raw_si:.2f} &gt; capacity {10 ** c:.2f}&quot;)</span>
+<span class="add">+            rejections.append({&quot;Product&quot;: prod, &quot;Blocking&quot;: blocking,</span>
+<span class="add">+                               &quot;Reason&quot;: f&quot;Needs more than {MAX_DOSE_PPM:g} ppm: at {MAX_DOSE_PPM:g} ppm &quot; + &quot;; &quot;.join(detail)})</span>
+<span class="ctx">             continue</span>
+<span class="del">-        dose, eff = found</span>
+<span class="add">+        dose = found</span>
+<span class="ctx">         row = {&quot;Product&quot;: prod, &quot;Required Dose (ppm)&quot;: dose,</span>
+<span class="del">-               f&quot;Effective {gov_key} at dose&quot;: eff.get(gov_key) if gov_val is not None else None,</span>
+<span class="add">+               f&quot;{gov_key} capacity at dose&quot;: (round(product_capacity(prod, recipe, gov_key, dose, ca_conc, conc_ph), 2)</span>
+<span class="add">+                                               if gov_val is not None else None),</span>
+<span class="ctx">                &quot;Cost (Rs/m3 feed)&quot;: None}</span>
+<span class="ctx">         price = prices.get(prod)</span></pre>
+<details><summary>Show full v2.1.0 code of run_expert_simulation</summary><pre>def run_expert_simulation(conc_indices, conc_ions, formulations, gov_key=&quot;LSI&quot;, prices=None, sg=None):
+    &quot;&quot;&quot;Find the lowest viable dose for each product.
+    Returns (successes, rejections). successes are sorted by cost/m3 when every price is known,
+    otherwise by required dose, then catalogue order  [M14].&quot;&quot;&quot;
+    prices = prices or PRODUCT_PRICE_PER_KG
+    successes, rejections = [], []
+    gov_val = conc_indices.get(gov_key)
+    names = [p for p in CATALOG_ORDER if p in formulations] + [p for p in formulations if p not in CATALOG_ORDER]
+    caso4_mass = precipitable_mass_mgL(&quot;CaSO4&quot;, conc_ions, conc_indices)
+    sio2_mass = precipitable_mass_mgL(&quot;Si(OH)4&quot;, conc_ions, conc_indices)
+    doses = [MIN_DOSE_PPM + i * DOSE_STEP_PPM for i in range(int((MAX_DOSE_PPM - MIN_DOSE_PPM) / DOSE_STEP_PPM) + 1)]
+    ca_conc = conc_ions.get(&#x27;Ca&#x27;, 0.0)
+    conc_ph = conc_indices.get(&quot;_pH&quot;, 8.0)
+    for prod in names:
+        recipe = formulations[prod]
+        over = [(p, v, l) for p, v, l, ok in check_product_limits(prod, conc_indices, gov_key) if not ok]
+        if over:
+            rejections.append({&quot;Product&quot;: prod, &quot;Blocking&quot;: [p for p, _v, _l in over],
+                               &quot;Reason&quot;: &quot;Exceeds product limits: &quot; + &quot;; &quot;.join(f&quot;{p} {v:.2f} &gt; max {l:g}&quot; for p, v, l in over)})
+            continue
+        has_polymer = any(p in recipe for p in POLYMERS)
+        if not has_polymer and gov_val is not None and gov_val &gt; 2.5:
+            rejections.append({&quot;Product&quot;: prod, &quot;Blocking&quot;: [gov_key],
+                               &quot;Reason&quot;: &quot;Phosphonate-only product at index &gt; 2.5 (calcium phosphonate risk)&quot;})
+            continue
+        found = None
+        for dose in doses:
+            # Bounded product capacity at this dose  [C2]; upper limits only  [B1]
+            if gov_val is not None and gov_val &gt; product_capacity(prod, recipe, gov_key, dose, ca_conc, conc_ph):
+                continue
+            ok = True
+            for salt, raw_mass in ((&quot;CaSO4&quot;, caso4_mass), (&quot;Si(OH)4&quot;, sio2_mass)):
+                raw_si = conc_indices.get(salt, 0)
+                if raw_si &lt;= 0:
+                    continue
+                cap_si = product_capacity(prod, recipe, salt, dose, ca_conc, conc_ph)
+                if raw_si &gt; cap_si:
+                    residual = raw_mass * (raw_si - cap_si) / raw_si   # uncontrolled share of the excess
+                    if residual &gt; 0.5:
+                        ok = False
+                        break
+            if ok:
+                found = dose
+                break
+        if found is None:
+            blocking, detail = [], []
+            if gov_val is not None:
+                c = product_capacity(prod, recipe, gov_key, MAX_DOSE_PPM, ca_conc, conc_ph)
+                if gov_val &gt; c:
+                    blocking.append(gov_key)
+                    detail.append(f&quot;{gov_key} {gov_val:.2f} &gt; capacity {c:.2f}&quot;)
+            for salt, raw_mass in ((&quot;CaSO4&quot;, caso4_mass), (&quot;Si(OH)4&quot;, sio2_mass)):
+                raw_si = conc_indices.get(salt, 0)
+                if raw_si &gt; 0:
+                    c = product_capacity(prod, recipe, salt, MAX_DOSE_PPM, ca_conc, conc_ph)
+                    if raw_si &gt; c and raw_mass * (raw_si - c) / raw_si &gt; 0.5:
+                        blocking.append(salt)
+                        detail.append(f&quot;{salt} ratio {10 ** raw_si:.2f} &gt; capacity {10 ** c:.2f}&quot;)
+            rejections.append({&quot;Product&quot;: prod, &quot;Blocking&quot;: blocking,
+                               &quot;Reason&quot;: f&quot;Needs more than {MAX_DOSE_PPM:g} ppm: at {MAX_DOSE_PPM:g} ppm &quot; + &quot;; &quot;.join(detail)})
+            continue
+        dose = found
+        row = {&quot;Product&quot;: prod, &quot;Required Dose (ppm)&quot;: dose,
+               f&quot;{gov_key} capacity at dose&quot;: (round(product_capacity(prod, recipe, gov_key, dose, ca_conc, conc_ph), 2)
+                                               if gov_val is not None else None),
+               &quot;Cost (Rs/m3 feed)&quot;: None}
+        price = prices.get(prod)
+        if price:
+            row[&quot;Cost (Rs/m3 feed)&quot;] = round(dose / 1000.0 * price, 3)  # mg/L = g/m3
+        successes.append(row)
+    all_priced = successes and all(r[&quot;Cost (Rs/m3 feed)&quot;] is not None for r in successes)
+    order = {p: i for i, p in enumerate(names)}
+    if all_priced:
+        successes.sort(key=lambda r: (r[&quot;Cost (Rs/m3 feed)&quot;], order[r[&quot;Product&quot;]]))
+    else:
+        successes.sort(key=lambda r: (r[&quot;Required Dose (ppm)&quot;], order[r[&quot;Product&quot;]]))
+    return successes, rejections</pre></details>
+</div>
+<div class='item'>
+<b><code>optimise_acid</code></b><span class='tag chg'>CHANGED</span>
+<p>New optional <code>formulations</code> argument and <code>'beyond_target'</code> in the result. If no product can control the water at the LSI target only because of the CaCO3 index, more acid is added until one can; if acid cannot help (silica, barium), the least acid that meets the target is used.</p>
+<p><b>Find:</b> <code>def optimise_acid(</code></p>
+<pre><span class="hunk">@@ -1,22 +1,44 @@</span>
+<span class="del">-def optimise_acid(feed_ions, feed_ph, temp_c, recovery_pct, rejection_pct, acid, target_index):</span>
+<span class="del">-    &quot;&quot;&quot;Lowest acid dose that brings the governing concentrate index to &lt;= target  [M15].</span>
+<span class="del">-    Returns dict(treated_ph, dose, reachable, caso4_warning).&quot;&quot;&quot;</span>
+<span class="add">+def optimise_acid(feed_ions, feed_ph, temp_c, recovery_pct, rejection_pct, acid, target_index, formulations=None):</span>
+<span class="add">+    &quot;&quot;&quot;Lowest acid dose that brings the governing concentrate index to &lt;= target  [M15], and - when no</span>
+<span class="add">+    antiscalant can control the concentrate at that point only because of the CaCO3 index - continues</span>
+<span class="add">+    lowering the pH until one can  [C2]. Acid is not added for silica, BaSO4 etc., which it cannot fix.</span>
+<span class="add">+    Returns dict(treated_ph, dose, reachable, caso4_warning, beyond_target).&quot;&quot;&quot;</span>
+<span class="add">+    formulations = formulations or FORMULATIONS</span>
+<span class="add">+</span>
+<span class="add">+    def selection_state(idx, conc, gov):</span>
+<span class="add">+        # (any viable product, could more acid help = some product blocked only by the CaCO3 index)</span>
+<span class="add">+        succ, rej = run_expert_simulation(idx, conc, formulations, gov)</span>
+<span class="add">+        return bool(succ), any(r.get(&quot;Blocking&quot;) and set(r[&quot;Blocking&quot;]) &lt;= {gov} for r in rej)</span>
+<span class="ctx">     def evaluate(ph):</span>
+<span class="ctx">         treated, dose = apply_acid(feed_ions, feed_ph, ph, temp_c, acid)</span>
+<span class="ctx">         _p, conc, cf = stream_concentrations(treated, recovery_pct, rejection_pct)</span>
+<span class="del">-        idx = calculate_scaling_indices(ph + math.log10(cf), temp_c, conc)</span>
+<span class="add">+        idx = calculate_scaling_indices(concentrate_ph(ph, treated, conc, cf, temp_c), temp_c, conc)</span>
+<span class="ctx">         return treated, dose, idx, conc</span>
+<span class="ctx">     _t, _d, idx0, conc0 = evaluate(feed_ph)</span>
+<span class="ctx">     gov = governing_index(calc_tds(conc0))</span>
+<span class="ctx">     base_caso4 = idx0[&quot;Ratio_CaSO4&quot;]</span>
+<span class="del">-    if idx0.get(gov) is None or idx0[gov] &lt;= target_index:</span>
+<span class="del">-        return {&quot;treated_ph&quot;: feed_ph, &quot;dose&quot;: 0.0, &quot;reachable&quot;: True, &quot;caso4_warning&quot;: False}</span>
+<span class="del">-    ph = feed_ph</span>
+<span class="del">-    while ph &gt; ACID_PH_FLOOR + 1e-9:</span>
+<span class="add">+    if idx0.get(gov) is None:</span>
+<span class="add">+        return {&quot;treated_ph&quot;: feed_ph, &quot;dose&quot;: 0.0, &quot;reachable&quot;: True, &quot;caso4_warning&quot;: False, &quot;beyond_target&quot;: False}</span>
+<span class="add">+    def result(ph, dose, idx, beyond):</span>
+<span class="add">+        c = idx[&quot;Ratio_CaSO4&quot;]</span>
+<span class="add">+        warn = ACIDS[acid][&quot;anion&quot;] == &quot;SO4&quot; and c &gt; 1.0 and c &gt; 1.1 * base_caso4</span>
+<span class="add">+        return {&quot;treated_ph&quot;: ph, &quot;dose&quot;: dose, &quot;reachable&quot;: True, &quot;caso4_warning&quot;: warn, &quot;beyond_target&quot;: beyond}</span>
+<span class="add">+</span>
+<span class="add">+    ph, dose, idx, conc = feed_ph, 0.0, idx0, conc0</span>
+<span class="add">+    first = None                       # least acid that meets the index target</span>
+<span class="add">+    while True:</span>
+<span class="add">+        if idx.get(gov) is not None and idx[gov] &lt;= target_index:</span>
+<span class="add">+            if first is None:</span>
+<span class="add">+                first = (ph, dose, idx)</span>
+<span class="add">+            viable, acid_can_help = selection_state(idx, conc, gov)</span>
+<span class="add">+            if viable:</span>
+<span class="add">+                return result(ph, dose, idx, beyond=ph &lt; first[0])</span>
+<span class="add">+            if not acid_can_help:      # silica / BaSO4 / limits that acid cannot fix: use the least acid</span>
+<span class="add">+                return result(*first, beyond=False)</span>
+<span class="add">+        if ph &lt;= ACID_PH_FLOOR + 1e-9:</span>
+<span class="add">+            break</span>
+<span class="ctx">         ph = round(ph - 0.05, 2)</span>
+<span class="del">-        _t, dose, idx, _c = evaluate(ph)</span>
+<span class="del">-        if idx.get(gov) is not None and idx[gov] &lt;= target_index:</span>
+<span class="del">-            c = idx[&quot;Ratio_CaSO4&quot;]</span>
+<span class="del">-            warn = ACIDS[acid][&quot;anion&quot;] == &quot;SO4&quot; and c &gt; 1.0 and c &gt; 1.1 * base_caso4</span>
+<span class="del">-            return {&quot;treated_ph&quot;: ph, &quot;dose&quot;: dose, &quot;reachable&quot;: True, &quot;caso4_warning&quot;: warn}</span>
+<span class="del">-    return {&quot;treated_ph&quot;: feed_ph, &quot;dose&quot;: 0.0, &quot;reachable&quot;: False, &quot;caso4_warning&quot;: False}</span>
+<span class="add">+        _t, dose, idx, conc = evaluate(ph)</span>
+<span class="add">+    if first is not None:              # no product even at the pH floor: use the least acid meeting the target</span>
+<span class="add">+        return result(*first, beyond=False)</span>
+<span class="add">+    return {&quot;treated_ph&quot;: feed_ph, &quot;dose&quot;: 0.0, &quot;reachable&quot;: False, &quot;caso4_warning&quot;: False, &quot;beyond_target&quot;: False}</span></pre>
+<details><summary>Show full v2.1.0 code of optimise_acid</summary><pre>def optimise_acid(feed_ions, feed_ph, temp_c, recovery_pct, rejection_pct, acid, target_index, formulations=None):
+    &quot;&quot;&quot;Lowest acid dose that brings the governing concentrate index to &lt;= target  [M15], and - when no
+    antiscalant can control the concentrate at that point only because of the CaCO3 index - continues
+    lowering the pH until one can  [C2]. Acid is not added for silica, BaSO4 etc., which it cannot fix.
+    Returns dict(treated_ph, dose, reachable, caso4_warning, beyond_target).&quot;&quot;&quot;
+    formulations = formulations or FORMULATIONS
+
+    def selection_state(idx, conc, gov):
+        # (any viable product, could more acid help = some product blocked only by the CaCO3 index)
+        succ, rej = run_expert_simulation(idx, conc, formulations, gov)
+        return bool(succ), any(r.get(&quot;Blocking&quot;) and set(r[&quot;Blocking&quot;]) &lt;= {gov} for r in rej)
+    def evaluate(ph):
+        treated, dose = apply_acid(feed_ions, feed_ph, ph, temp_c, acid)
+        _p, conc, cf = stream_concentrations(treated, recovery_pct, rejection_pct)
+        idx = calculate_scaling_indices(concentrate_ph(ph, treated, conc, cf, temp_c), temp_c, conc)
+        return treated, dose, idx, conc
+    _t, _d, idx0, conc0 = evaluate(feed_ph)
+    gov = governing_index(calc_tds(conc0))
+    base_caso4 = idx0[&quot;Ratio_CaSO4&quot;]
+    if idx0.get(gov) is None:
+        return {&quot;treated_ph&quot;: feed_ph, &quot;dose&quot;: 0.0, &quot;reachable&quot;: True, &quot;caso4_warning&quot;: False, &quot;beyond_target&quot;: False}
+    def result(ph, dose, idx, beyond):
+        c = idx[&quot;Ratio_CaSO4&quot;]
+        warn = ACIDS[acid][&quot;anion&quot;] == &quot;SO4&quot; and c &gt; 1.0 and c &gt; 1.1 * base_caso4
+        return {&quot;treated_ph&quot;: ph, &quot;dose&quot;: dose, &quot;reachable&quot;: True, &quot;caso4_warning&quot;: warn, &quot;beyond_target&quot;: beyond}
+
+    ph, dose, idx, conc = feed_ph, 0.0, idx0, conc0
+    first = None                       # least acid that meets the index target
+    while True:
+        if idx.get(gov) is not None and idx[gov] &lt;= target_index:
+            if first is None:
+                first = (ph, dose, idx)
+            viable, acid_can_help = selection_state(idx, conc, gov)
+            if viable:
+                return result(ph, dose, idx, beyond=ph &lt; first[0])
+            if not acid_can_help:      # silica / BaSO4 / limits that acid cannot fix: use the least acid
+                return result(*first, beyond=False)
+        if ph &lt;= ACID_PH_FLOOR + 1e-9:
+            break
+        ph = round(ph - 0.05, 2)
+        _t, dose, idx, conc = evaluate(ph)
+    if first is not None:              # no product even at the pH floor: use the least acid meeting the target
+        return result(*first, beyond=False)
+    return {&quot;treated_ph&quot;: feed_ph, &quot;dose&quot;: 0.0, &quot;reachable&quot;: False, &quot;caso4_warning&quot;: False, &quot;beyond_target&quot;: False}</pre></details>
+</div>
+<div class='item'>
+<b><code>run_projection</code></b><span class='tag chg'>CHANGED</span>
+<p>Three small edits: CO2 with the analysis, concentrate pH via concentrate_ph(), formulations passed to optimise_acid, and one new warning when acid goes beyond the target.</p>
+<p><b>Find:</b> <code>def run_projection(</code></p>
+<pre><span class="hunk">@@ -18,5 +18,5 @@</span>
+<span class="ctx">     if abs(err) &gt; 10.0:</span>
+<span class="ctx">         out[&quot;warnings&quot;].append(f&quot;Entered analysis is {err:.1f}% out of ion balance - check the lab analysis before relying on results.&quot;)</span>
+<span class="del">-    co2_calc = co2_from_alkalinity(ions.get(&#x27;HCO3&#x27;, 0.0), feed_ph, temp_c)</span>
+<span class="add">+    co2_calc = co2_from_alkalinity(ions.get(&#x27;HCO3&#x27;, 0.0), feed_ph, temp_c, ions=ions)</span>
+<span class="ctx">     out[&quot;co2_entered&quot;], out[&quot;co2_calc&quot;] = ions.get(&#x27;CO2&#x27;, 0.0), co2_calc</span>
+<span class="ctx">     if abs(co2_calc - ions.get(&#x27;CO2&#x27;, 0.0)) &gt; max(2.0, 0.5 * co2_calc):</span>
+<span class="hunk">@@ -27,9 +27,13 @@</span>
+<span class="ctx"> </span>
+<span class="ctx">     if auto_acid:</span>
+<span class="del">-        opt = optimise_acid(ions, feed_ph, temp_c, recovery_pct, rejection_pct, acid, target_index)</span>
+<span class="add">+        opt = optimise_acid(ions, feed_ph, temp_c, recovery_pct, rejection_pct, acid, target_index, formulations)</span>
+<span class="ctx">         treated_ph = opt[&quot;treated_ph&quot;]</span>
+<span class="ctx">         if not opt[&quot;reachable&quot;]:</span>
+<span class="ctx">             out[&quot;warnings&quot;].append(f&quot;Auto-acid could not reach the index target of {target_index} above pH {ACID_PH_FLOOR} - no acid applied. &quot;</span>
+<span class="ctx">                                    &quot;Consider lower recovery, softening, or manual pH.&quot;)</span>
+<span class="add">+        if opt.get(&quot;beyond_target&quot;):</span>
+<span class="add">+            out[&quot;warnings&quot;].append(f&quot;Acid was increased beyond the index target of {target_index} (treated pH &quot;</span>
+<span class="add">+                                   f&quot;{opt[&#x27;treated_ph&#x27;]:.2f}) because no antiscalant could control the concentrate&#x27;s CaCO3 &quot;</span>
+<span class="add">+                                   &quot;index at the target.&quot;)</span>
+<span class="ctx">         if opt[&quot;caso4_warning&quot;]:</span>
+<span class="ctx">             out[&quot;warnings&quot;].append(&quot;H2SO4 dosing raises CaSO4 saturation in the concentrate above 1.0 - consider HCl.&quot;)</span>
+<span class="hunk">@@ -44,6 +48,6 @@</span>
+<span class="ctx">     raw_perm, raw_conc, cf = stream_concentrations(ions, recovery_pct, rejection_pct)</span>
+<span class="ctx">     perm, conc, _cf = stream_concentrations(treated, recovery_pct, rejection_pct)</span>
+<span class="del">-    raw_conc_ph = feed_ph + math.log10(cf)</span>
+<span class="del">-    conc_ph = treated_ph + math.log10(cf)</span>
+<span class="add">+    raw_conc_ph = concentrate_ph(feed_ph, ions, raw_conc, cf, temp_c)          # [C1]</span>
+<span class="add">+    conc_ph = concentrate_ph(treated_ph, treated, conc, cf, temp_c)</span>
+<span class="ctx">     out.update({&quot;cf&quot;: cf, &quot;perm_ions&quot;: perm, &quot;raw_conc_ions&quot;: raw_conc, &quot;conc_ions&quot;: conc,</span>
+<span class="ctx">                 &quot;raw_conc_ph&quot;: raw_conc_ph, &quot;conc_ph&quot;: conc_ph,</span></pre>
+<details><summary>Show full v2.1.0 code of run_projection</summary><pre>def run_projection(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, perm_ph,
+                   auto_acid=True, manual_ph=None, acid=&quot;H2SO4 (98%)&quot;, target_index=2.5,
+                   auto_balance=True, formulations=None):
+    &quot;&quot;&quot;Complete projection without any UI. Returns a dict with every intermediate result.
+    This is the function a web backend (e.g. Chembond Flux) should call.&quot;&quot;&quot;
+    formulations = formulations or FORMULATIONS
+    errors = validate_inputs(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph,
+                             None if auto_acid else manual_ph)
+    out = {&quot;errors&quot;: errors, &quot;warnings&quot;: [], &quot;engine_version&quot;: ENGINE_VERSION}
+    if errors:
+        return out
+    cat, an, err = ion_balance(raw_ions)
+    out[&quot;balance_entered&quot;] = {&quot;cations_meq&quot;: cat, &quot;anions_meq&quot;: an, &quot;error_pct&quot;: err}
+    ions = dict(raw_ions)
+    out[&quot;balance_adjustment&quot;] = &quot;not applied&quot;
+    if auto_balance and abs(err) &gt; 0.01:
+        ions, out[&quot;balance_adjustment&quot;] = balance_ions(ions)
+    if abs(err) &gt; 10.0:
+        out[&quot;warnings&quot;].append(f&quot;Entered analysis is {err:.1f}% out of ion balance - check the lab analysis before relying on results.&quot;)
+    co2_calc = co2_from_alkalinity(ions.get(&#x27;HCO3&#x27;, 0.0), feed_ph, temp_c, ions=ions)
+    out[&quot;co2_entered&quot;], out[&quot;co2_calc&quot;] = ions.get(&#x27;CO2&#x27;, 0.0), co2_calc
+    if abs(co2_calc - ions.get(&#x27;CO2&#x27;, 0.0)) &gt; max(2.0, 0.5 * co2_calc):
+        out[&quot;warnings&quot;].append(f&quot;Entered CO2 ({ions.get(&#x27;CO2&#x27;, 0.0):.1f} mg/L) is inconsistent with pH and alkalinity &quot;
+                               f&quot;(calculated {co2_calc:.1f} mg/L); the calculated value is used.&quot;)
+    ions[&#x27;CO2&#x27;] = co2_calc
+    out[&quot;feed_ions&quot;] = ions
+
+    if auto_acid:
+        opt = optimise_acid(ions, feed_ph, temp_c, recovery_pct, rejection_pct, acid, target_index, formulations)
+        treated_ph = opt[&quot;treated_ph&quot;]
+        if not opt[&quot;reachable&quot;]:
+            out[&quot;warnings&quot;].append(f&quot;Auto-acid could not reach the index target of {target_index} above pH {ACID_PH_FLOOR} - no acid applied. &quot;
+                                   &quot;Consider lower recovery, softening, or manual pH.&quot;)
+        if opt.get(&quot;beyond_target&quot;):
+            out[&quot;warnings&quot;].append(f&quot;Acid was increased beyond the index target of {target_index} (treated pH &quot;
+                                   f&quot;{opt[&#x27;treated_ph&#x27;]:.2f}) because no antiscalant could control the concentrate&#x27;s CaCO3 &quot;
+                                   &quot;index at the target.&quot;)
+        if opt[&quot;caso4_warning&quot;]:
+            out[&quot;warnings&quot;].append(&quot;H2SO4 dosing raises CaSO4 saturation in the concentrate above 1.0 - consider HCl.&quot;)
+    else:
+        treated_ph = manual_ph
+        if manual_ph &gt; feed_ph:  # [B10]
+            out[&quot;warnings&quot;].append(&quot;Adjusted pH is above the raw pH; caustic dosing is not modelled - raw pH used.&quot;)
+            treated_ph = feed_ph
+    treated, acid_dose = apply_acid(ions, feed_ph, treated_ph, temp_c, acid)
+    out.update({&quot;treated_ph&quot;: treated_ph, &quot;acid_dose_ppm&quot;: acid_dose, &quot;acid&quot;: acid, &quot;treated_ions&quot;: treated})
+
+    raw_perm, raw_conc, cf = stream_concentrations(ions, recovery_pct, rejection_pct)
+    perm, conc, _cf = stream_concentrations(treated, recovery_pct, rejection_pct)
+    raw_conc_ph = concentrate_ph(feed_ph, ions, raw_conc, cf, temp_c)          # [C1]
+    conc_ph = concentrate_ph(treated_ph, treated, conc, cf, temp_c)
+    out.update({&quot;cf&quot;: cf, &quot;perm_ions&quot;: perm, &quot;raw_conc_ions&quot;: raw_conc, &quot;conc_ions&quot;: conc,
+                &quot;raw_conc_ph&quot;: raw_conc_ph, &quot;conc_ph&quot;: conc_ph,
+                &quot;conc_flow_m3h&quot;: feed_flow * (1 - recovery_pct / 100.0)})
+    out[&quot;idx_feed&quot;] = calculate_scaling_indices(feed_ph, temp_c, ions)
+    out[&quot;idx_treated&quot;] = calculate_scaling_indices(treated_ph, temp_c, treated)
+    out[&quot;idx_perm&quot;] = calculate_scaling_indices(perm_ph, temp_c, perm)
+    out[&quot;idx_raw_conc&quot;] = calculate_scaling_indices(raw_conc_ph, temp_c, raw_conc)
+    out[&quot;idx_conc&quot;] = idx = calculate_scaling_indices(conc_ph, temp_c, conc)
+    out[&quot;gov_key&quot;] = gov = governing_index(calc_tds(conc))
+    if idx[&quot;Ionic_Strength_raw&quot;] &gt; DAVIES_MAX_I:
+        out[&quot;warnings&quot;].append(f&quot;Concentrate ionic strength {idx[&#x27;Ionic_Strength_raw&#x27;]:.2f} M exceeds the Davies model range &quot;
+                               f&quot;({DAVIES_MAX_I} M); results are indicative only (use a Pitzer model for SWRO).&quot;)
+    if conc_ph &gt; 8.5 and conc.get(&#x27;SiO2&#x27;, 0) &gt; 20 and (conc.get(&#x27;Mg&#x27;, 0) &gt; 0 or conc.get(&#x27;Fe&#x27;, 0) &gt; 0):  # [M5]
+        out[&quot;warnings&quot;].append(&quot;Concentrate pH &gt; 8.5 with silica present: magnesium/iron silicate fouling is possible. &quot;
+                               &quot;This is not quantified by the model.&quot;)
+    out[&quot;feal_advisory&quot;] = ions.get(&#x27;Fe&#x27;, 0) &gt; 0.05 or ions.get(&#x27;Al&#x27;, 0) &gt; 0.05  # feed basis  [M10]
+    out[&quot;precip&quot;] = precipitable_mass_table(conc, idx, out[&quot;conc_flow_m3h&quot;])
+    out[&quot;successes&quot;], out[&quot;rejections&quot;] = run_expert_simulation(idx, conc, formulations, gov)
+    return out</pre></details>
+</div>
+<h3 id='A5'>A5. Report text <span class='sub'>(C2, C5)</span></h3>
+<div class='item'>
+<b><code>ASSUMPTIONS</code></b><span class='tag chg'>CHANGED</span>
+<p>Two assumption lines updated (concentrate pH method; bounded dose model with calcium tolerance).</p>
+<p><b>Find:</b> <code>ASSUMPTIONS =</code></p>
+<pre><span class="hunk">@@ -2,8 +2,9 @@</span>
+<span class="ctx">     &quot;Activity coefficients: Davies equation; ion pairing for the major sulfate, bicarbonate and fluoride complexes.&quot;,</span>
+<span class="ctx">     &quot;Equilibrium constants: phreeqc.dat (25 C) with van &#x27;t Hoff temperature correction; carbonate constants per Harned/Plummer.&quot;,</span>
+<span class="del">-    &quot;Concentrate pH = treated feed pH + log10(CF), assuming full CO2 passage (ASTM D4582 approach).&quot;,</span>
+<span class="add">+    &quot;Concentrate pH from the bicarbonate/CO2 equilibrium with activity corrections, assuming full CO2 passage (ASTM D4582 approach).&quot;,</span>
+<span class="ctx">     &quot;Mass balance includes salt passage; permeate from the log-mean feed-side concentration.&quot;,</span>
+<span class="ctx">     &quot;Amorphous silica solubility: Fournier &amp; Rowe (1977) with pH correction (pKa 9.84).&quot;,</span>
+<span class="del">-    &quot;Antiscalant dose response is a heuristic model; product maximum limits are PLACEHOLDERS pending Chembond test data.&quot;,</span>
+<span class="add">+    &quot;Antiscalant dose response: raw-material k-factor model (actives on acid basis), bounded by each product&#x27;s maximum limit, &quot;</span>
+<span class="add">+    &quot;with a calcium-tolerance correction for ATMP, HEDP, homopolymer, PMA and DETMPA.&quot;,</span>
+<span class="ctx">     &quot;Precipitable mass is a worst-case equilibrium estimate; inhibition keeps salts in solution rather than removing them.&quot;,</span>
+<span class="ctx">     &quot;Not valid for concentrate ionic strength above 0.5 M (seawater) without a Pitzer model.&quot;,</span></pre>
+<details><summary>Show full v2.1.0 code of ASSUMPTIONS</summary><pre>ASSUMPTIONS = [
+    &quot;Activity coefficients: Davies equation; ion pairing for the major sulfate, bicarbonate and fluoride complexes.&quot;,
+    &quot;Equilibrium constants: phreeqc.dat (25 C) with van &#x27;t Hoff temperature correction; carbonate constants per Harned/Plummer.&quot;,
+    &quot;Concentrate pH from the bicarbonate/CO2 equilibrium with activity corrections, assuming full CO2 passage (ASTM D4582 approach).&quot;,
+    &quot;Mass balance includes salt passage; permeate from the log-mean feed-side concentration.&quot;,
+    &quot;Amorphous silica solubility: Fournier &amp; Rowe (1977) with pH correction (pKa 9.84).&quot;,
+    &quot;Antiscalant dose response: raw-material k-factor model (actives on acid basis), bounded by each product&#x27;s maximum limit, &quot;
+    &quot;with a calcium-tolerance correction for ATMP, HEDP, homopolymer, PMA and DETMPA.&quot;,
+    &quot;Precipitable mass is a worst-case equilibrium estimate; inhibition keeps salts in solution rather than removing them.&quot;,
+    &quot;Not valid for concentrate ionic strength above 0.5 M (seawater) without a Pitzer model.&quot;,
+]</pre></details>
+</div>
+<div class='item'>
+<b><code>_limit_label</code></b><span class='tag new'>NEW</span>
+<p>Column heading 'Product max (placeholder)' or 'Product max', following the switch.</p>
+<p><b>Where:</b> paste after <code>DISCLAIMER</code> (search for <code>DISCLAIMER =</code>) - or anywhere at module level before the first function that uses it.</p>
+<pre>def _limit_label():
+    &quot;&quot;&quot;Column heading for product limits  [C5].&quot;&quot;&quot;
+    return &quot;Product max (placeholder)&quot; if PRODUCT_LIMITS_ARE_PLACEHOLDERS else &quot;Product max&quot;</pre>
+</div>
+<div class='item'>
+<b><code>build_docx_report</code></b><span class='tag chg'>CHANGED</span>
+<p>Uses _limit_label() and prints the 'placeholder' sentence only while the switch is True.</p>
+<p><b>Find:</b> <code>def build_docx_report(</code></p>
+<pre><span class="hunk">@@ -47,5 +47,5 @@</span>
+<span class="ctx">     t = doc.add_table(rows=1, cols=4)</span>
+<span class="ctx">     t.style = &#x27;Table Grid&#x27;</span>
+<span class="del">-    for i, hd in enumerate([&quot;Parameter&quot;, &quot;Concentrate value&quot;, &quot;Product max (placeholder)&quot;, &quot;Status&quot;]):</span>
+<span class="add">+    for i, hd in enumerate([&quot;Parameter&quot;, &quot;Concentrate value&quot;, _limit_label(), &quot;Status&quot;]):</span>
+<span class="ctx">         t.rows[0].cells[i].text = hd</span>
+<span class="ctx">     for p, v, l, ok in check_product_limits(product, proj[&quot;idx_conc&quot;], proj[&quot;gov_key&quot;]):</span>
+<span class="hunk">@@ -54,6 +54,6 @@</span>
+<span class="ctx">         r[1].text, r[2].text, r[3].text = f&quot;{v:.3f}&quot;, f&quot;{l:g}&quot;, &quot;Within limit&quot; if ok else &quot;EXCEEDS&quot;</span>
+<span class="ctx">     doc.add_paragraph(&quot;Salt values are saturation ratios (ion activity product / solubility product); above 1.0 the &quot;</span>
+<span class="del">-                      &quot;concentrate is supersaturated and relies on antiscalant inhibition. Product limits are placeholders &quot;</span>
+<span class="del">-                      &quot;pending Chembond test data.&quot;)</span>
+<span class="add">+                      &quot;concentrate is supersaturated and relies on antiscalant inhibition.&quot;</span>
+<span class="add">+                      + (&quot; Product limits are placeholders pending Chembond test data.&quot; if PRODUCT_LIMITS_ARE_PLACEHOLDERS else &quot;&quot;))</span>
+<span class="ctx">     img = _chart_png(&quot;si&quot;, proj)</span>
+<span class="ctx">     if img:</span></pre>
+<details><summary>Show full v2.1.0 code of build_docx_report</summary><pre>def build_docx_report(proj, meta):
+    &quot;&quot;&quot;Word report  [B3][B4][B5][B6]. meta: product, dose, recovery_pct, rejection_pct, feed_flow,
+    temp_c, membrane_type, feed_ph, site (optional). Returns bytes.&quot;&quot;&quot;
+    from docx import Document
+    from docx.shared import Inches, Pt
+
+    product, dose = meta[&quot;product&quot;], meta[&quot;dose&quot;]
+    doc = Document()
+    doc.styles[&quot;Normal&quot;].font.size = Pt(10)
+    h = doc.add_heading(&#x27;CHEMBOND WATER TECHNOLOGIES&#x27;, 0)
+    h.alignment = 1
+    doc.add_heading(&#x27;RO SYSTEM PROJECTION &amp; TREATMENT PROPOSAL&#x27;, level=1).alignment = 1
+
+    doc.add_heading(&#x27;Executive Summary&#x27;, level=2)
+    doc.add_paragraph(summary_text(proj, product, dose, meta[&quot;recovery_pct&quot;]))
+    for w in proj[&quot;warnings&quot;]:
+        doc.add_paragraph(&quot;Note: &quot; + w)
+    if proj[&quot;feal_advisory&quot;]:
+        doc.add_paragraph(&quot;Pre-treatment advisory: feed iron or aluminium above 0.05 mg/L. Antiscalant and acid do not &quot;
+                          &quot;dissolve oxidised metals; improve pre-treatment (filtration / coagulation).&quot;)
+
+    doc.add_heading(&#x27;Treatment Specification&#x27;, level=2)
+    sg = PRODUCT_SG.get(product, 1.15)
+    prod_lph = dose * meta[&quot;feed_flow&quot;] / 1000.0 / sg
+    acid = ACIDS[proj[&quot;acid&quot;]]
+    acid_lph = proj[&quot;acid_dose_ppm&quot;] * meta[&quot;feed_flow&quot;] / 1000.0 / acid[&quot;sg&quot;]
+    spec = [
+        (&quot;Date generated&quot;, datetime.now(REPORT_TZ).strftime(&#x27;%Y-%m-%d %H:%M&#x27;) + &quot; &quot; + REPORT_TZ_LABEL),
+        (&quot;Engine version&quot;, ENGINE_VERSION),
+        (&quot;Site / analysis&quot;, meta.get(&quot;site&quot;) or &quot;-&quot;),
+        (&quot;Membrane type&quot;, meta[&quot;membrane_type&quot;]),
+        (&quot;Feed flow / temperature&quot;, f&quot;{meta[&#x27;feed_flow&#x27;]:g} m3/h / {meta[&#x27;temp_c&#x27;]:g} C&quot;),
+        (&quot;Recovery / salt rejection&quot;, f&quot;{meta[&#x27;recovery_pct&#x27;]:g} % / {meta[&#x27;rejection_pct&#x27;]:g} %&quot;),
+        (&quot;Concentration factor&quot;, f&quot;{proj[&#x27;cf&#x27;]:.2f}&quot;),
+        (&quot;Raw / treated feed pH&quot;, f&quot;{meta[&#x27;feed_ph&#x27;]:.2f} / {proj[&#x27;treated_ph&#x27;]:.2f}&quot;),
+        (&quot;Acid&quot;, f&quot;{proj[&#x27;acid&#x27;]}: {proj[&#x27;acid_dose_ppm&#x27;]:.2f} mg/L ({acid_lph:.3f} L/h)&quot; if proj[&#x27;acid_dose_ppm&#x27;] &gt; 0 else &quot;None&quot;),
+        (&quot;Antiscalant&quot;, f&quot;{product} at {dose:g} mg/L product on feed flow ({prod_lph:.3f} L/h at SG {sg})&quot;),
+        (&quot;Governing CaCO3 index&quot;, proj[&quot;gov_key&quot;]),
+    ]
+    t = doc.add_table(rows=0, cols=2)
+    t.style = &#x27;Table Grid&#x27;
+    for k, v in spec:
+        r = t.add_row().cells
+        r[0].text, r[1].text = k, str(v)
+
+    doc.add_heading(&#x27;Concentrate Saturation vs Product Limits&#x27;, level=2)
+    t = doc.add_table(rows=1, cols=4)
+    t.style = &#x27;Table Grid&#x27;
+    for i, hd in enumerate([&quot;Parameter&quot;, &quot;Concentrate value&quot;, _limit_label(), &quot;Status&quot;]):
+        t.rows[0].cells[i].text = hd
+    for p, v, l, ok in check_product_limits(product, proj[&quot;idx_conc&quot;], proj[&quot;gov_key&quot;]):
+        r = t.add_row().cells
+        r[0].text = p if p in (&quot;LSI&quot;, &quot;SDSI&quot;) else (p + &quot; (ratio)&quot;)
+        r[1].text, r[2].text, r[3].text = f&quot;{v:.3f}&quot;, f&quot;{l:g}&quot;, &quot;Within limit&quot; if ok else &quot;EXCEEDS&quot;
+    doc.add_paragraph(&quot;Salt values are saturation ratios (ion activity product / solubility product); above 1.0 the &quot;
+                      &quot;concentrate is supersaturated and relies on antiscalant inhibition.&quot;
+                      + (&quot; Product limits are placeholders pending Chembond test data.&quot; if PRODUCT_LIMITS_ARE_PLACEHOLDERS else &quot;&quot;))
+    img = _chart_png(&quot;si&quot;, proj)
+    if img:
+        doc.add_picture(BytesIO(img), width=Inches(6.0))
+
+    doc.add_heading(&#x27;Worst-Case Precipitable Mass (without inhibition)&#x27;, level=2)
+    t = doc.add_table(rows=1, cols=3)
+    t.style = &#x27;Table Grid&#x27;
+    for i, hd in enumerate([&quot;Salt&quot;, &quot;mg/L in concentrate&quot;, &quot;kg/day&quot;]):
+        t.rows[0].cells[i].text = hd
+    for row in proj[&quot;precip&quot;]:
+        r = t.add_row().cells
+        r[0].text, r[1].text, r[2].text = row[&quot;Salt&quot;], f&quot;{row[&#x27;mg/L&#x27;]:.2f}&quot;, f&quot;{row[&#x27;kg/day&#x27;]:.3f}&quot;
+    doc.add_paragraph(&quot;Mass that would deposit if the concentrate reached equilibrium. An effective antiscalant keeps &quot;
+                      &quot;this material in solution (delays precipitation); it does not remove it.&quot;)
+    img = _chart_png(&quot;mass&quot;, proj)
+    if img:
+        doc.add_picture(BytesIO(img), width=Inches(6.0))
+
+    doc.add_heading(&#x27;Annex A - Water Analysis (mg/L)&#x27;, level=2)
+    doc.add_paragraph(f&quot;Entered ion balance error: {proj[&#x27;balance_entered&#x27;][&#x27;error_pct&#x27;]:.2f}%. &quot;
+                      f&quot;Adjustment applied: {proj[&#x27;balance_adjustment&#x27;]}. CO2 entered {proj[&#x27;co2_entered&#x27;]:.1f} mg/L, &quot;
+                      f&quot;calculated {proj[&#x27;co2_calc&#x27;]:.1f} mg/L (calculated value used).&quot;)
+    cols = [&quot;Ion&quot;, &quot;Entered&quot;, &quot;Feed used&quot;, &quot;Treated feed&quot;, &quot;Permeate&quot;, &quot;Concentrate&quot;]
+    t = doc.add_table(rows=1, cols=len(cols))
+    t.style = &#x27;Table Grid&#x27;
+    for i, hd in enumerate(cols):
+        t.rows[0].cells[i].text = hd
+    entered = meta.get(&quot;entered_ions&quot;, {})
+    for k in ION_PROPS:
+        r = t.add_row().cells
+        vals = [ION_LABELS[k], entered.get(k, proj[&quot;feed_ions&quot;].get(k, 0)), proj[&quot;feed_ions&quot;].get(k, 0),
+                proj[&quot;treated_ions&quot;].get(k, 0), proj[&quot;perm_ions&quot;].get(k, 0), proj[&quot;conc_ions&quot;].get(k, 0)]
+        r[0].text = vals[0]
+        for i, v in enumerate(vals[1:], start=1):
+            r[i].text = f&quot;{v:.2f}&quot;
+
+    doc.add_heading(&#x27;Annex B - Assumptions&#x27;, level=2)
+    for a in ASSUMPTIONS:
+        doc.add_paragraph(a, style=&#x27;List Bullet&#x27;)
+    doc.add_heading(&#x27;Disclaimer&#x27;, level=2)
+    doc.add_paragraph(DISCLAIMER)
+    buf = BytesIO()
+    doc.save(buf)
+    return buf.getvalue()</pre></details>
+</div>
+<h2 id='B'>Part B: screens and report (your Django templates)</h2><p>These are Streamlit methods in our file, so copy the behaviour, not the code. Our diff is included for reference.</p>
+<div class='item'><b>Product Selection screen</b> <span class='sub'>(our <code>_formulation_tab</code>)</span><ul>
+<li>Project X grid: apply <code>active_recipe()</code> to the product recipe before computing the grid (acid basis).</li>
+<li>Viable-products table: the column <b>'Effective LSI at dose (heuristic)'</b> becomes <b>'LSI capacity at dose'</b> (from the result key <code>'LSI capacity at dose'</code> / <code>'SDSI capacity at dose'</code>).</li>
+<li>Caption under the table: 'Products are rejected when the concentrate exceeds the product's maximum limits (PLACEHOLDER values pending Chembond data). The required dose is the lowest dose whose product capacity covers the concentrate.' The bracketed part only while the placeholder switch is True.</li>
+<li>Rejected-products table: show only Product and Reason (do not show the new 'Blocking' field).</li>
+<li><b>Keep your own ±1 mg/L finalise band and admin-only custom blends</b> - do not copy our finalise input or admin-code logic.</li>
+</ul><details><summary>Show our code changes for reference</summary><pre><span class="hunk">@@ -9,5 +9,5 @@</span>
+<span class="ctx">         with b:</span>
+<span class="ctx">             px_dose = st.slider(&quot;Product dose (mg/L on feed flow)&quot;, MIN_DOSE_PPM, MAX_DOSE_PPM, 5.0, DOSE_STEP_PPM, key=&quot;px_dose&quot;)</span>
+<span class="del">-        recipe = self.formulations[px_product]</span>
+<span class="add">+        recipe = active_recipe(self.formulations[px_product])  # acid basis  [C4]</span>
+<span class="ctx">         salts = [&quot;LSI&quot;, &quot;SDSI&quot;, &quot;CaSO4&quot;, &quot;BaSO4&quot;, &quot;SrSO4&quot;, &quot;CaF2&quot;, &quot;Si(OH)4&quot;]</span>
+<span class="ctx">         kd = {s: sum(px_dose * p * K_FACTORS.get(i, {}).get(s, 0.0) for i, p in recipe.items()) for s in salts}</span>
+<span class="hunk">@@ -19,6 +19,7 @@</span>
+<span class="ctx">         st.markdown(&quot;---&quot;)</span>
+<span class="ctx">         st.subheader(&quot;Automated product selection&quot;)</span>
+<span class="del">-        st.caption(&quot;Products are rejected when the concentrate exceeds the product&#x27;s maximum limits &quot;</span>
+<span class="del">-                   &quot;(PLACEHOLDER values pending Chembond data), then the lowest dose meeting the dose-response criteria is found.&quot;)</span>
+<span class="add">+        st.caption(&quot;Products are rejected when the concentrate exceeds the product&#x27;s maximum limits&quot;</span>
+<span class="add">+                   + (&quot; (PLACEHOLDER values pending Chembond data)&quot; if PRODUCT_LIMITS_ARE_PLACEHOLDERS else &quot;&quot;)</span>
+<span class="add">+                   + &quot;. The required dose is the lowest dose whose product capacity covers the concentrate.&quot;)</span>
+<span class="ctx">         succ, rej = proj[&quot;successes&quot;], proj[&quot;rejections&quot;]</span>
+<span class="ctx">         if succ:</span>
+<span class="hunk">@@ -40,5 +41,5 @@</span>
+<span class="ctx">         if rej:</span>
+<span class="ctx">             with st.expander(f&quot;Rejected products and reasons ({len(rej)})&quot;, expanded=not succ):</span>
+<span class="del">-                st.dataframe(pd.DataFrame(rej), use_container_width=True, hide_index=True)</span>
+<span class="add">+                st.dataframe(pd.DataFrame(rej)[[&quot;Product&quot;, &quot;Reason&quot;]], use_container_width=True, hide_index=True)</span>
+<span class="ctx">         if not succ:</span>
+<span class="ctx">             self._custom_blend()</span></pre></details></div>
+<div class='item'><b>Custom blend (admin)</b> <span class='sub'>(our <code>_custom_blend</code>)</span><ul>
+<li>Caption text only: tell users to enter % active as on the product sheet (HEDP as PO4, DETMPA as acid, polymers as % solids). Keep your role-based access.</li>
+</ul><details><summary>Show our code changes for reference</summary><pre><span class="hunk">@@ -22,5 +22,6 @@</span>
+<span class="ctx">         dose = st.number_input(&quot;Custom blend dose (mg/L on feed flow)&quot;, MIN_DOSE_PPM, MAX_DOSE_PPM, 6.0, 0.5)</span>
+<span class="ctx">         total = sum(pct.values())</span>
+<span class="del">-        st.caption(f&quot;Total actives: {total:.1f}% (must be between 0 and 100%). Custom blends use the default placeholder limits.&quot;)</span>
+<span class="add">+        st.caption(f&quot;Total actives: {total:.1f}% (must be between 0 and 100%). Enter % active as on the product sheet &quot;</span>
+<span class="add">+                   &quot;(HEDP as PO4, DETMPA as acid, polymers as % solids). Custom blends use the default limits.&quot;)</span>
+<span class="ctx">         b1, b2 = st.columns(2)</span>
+<span class="ctx">         if b1.button(&quot;Use custom blend&quot;):</span></pre></details></div>
+<div class='item'><b>Report screen (web) - dose chart</b> <span class='sub'>(our <code>_report_tab</code>)</span><ul>
+<li>Replace the 'Extended Performance Curve Matrix' (effective SI vs dose) with a <b>'Product capacity vs dose'</b> chart: for the governing index (LSI or S&amp;DSI) and, when present, CaSO4 and silica (as log10 ratio), plot <code>product_capacity(product, recipe, salt, dose, ca_conc, conc_ph)</code> for dose 0-8 mg/L in 0.5 steps, where <code>ca_conc = proj['conc_ions']['Ca']</code> and <code>conc_ph = proj['idx_conc']['_pH']</code>.</li>
+<li>Add a dotted horizontal line for each series at this water's concentrate value (LSI, or log10 of the ratio) and keep the red vertical line at the finalised dose. Where a solid line crosses its dotted line is the required dose.</li>
+<li>Limits table heading uses _limit_label(). Keep your existing wording for doses finalised below the required dose.</li>
+</ul><details><summary>Show our code changes for reference</summary><pre><span class="hunk">@@ -11,5 +11,5 @@</span>
+<span class="ctx">         st.write(summary_text(proj, prod, dose, inp[&quot;recovery_pct&quot;]))</span>
+<span class="ctx">         rows = check_product_limits(prod, proj[&quot;idx_conc&quot;], proj[&quot;gov_key&quot;])</span>
+<span class="del">-        st.dataframe(pd.DataFrame([{&quot;Parameter&quot;: p, &quot;Concentrate value&quot;: round(v, 3), &quot;Product max (placeholder)&quot;: l,</span>
+<span class="add">+        st.dataframe(pd.DataFrame([{&quot;Parameter&quot;: p, &quot;Concentrate value&quot;: round(v, 3), _limit_label(): l,</span>
+<span class="ctx">                                     &quot;Status&quot;: &quot;Within limit&quot; if ok else &quot;EXCEEDS&quot;} for p, v, l, ok in rows]),</span>
+<span class="ctx">                      use_container_width=True, hide_index=True)</span>
+<span class="hunk">@@ -30,18 +30,31 @@</span>
+<span class="ctx">                    &quot;solution (delays precipitation); it does not remove it.&quot;)</span>
+<span class="ctx"> </span>
+<span class="del">-        st.write(f&quot;### Dose response (heuristic): {prod}&quot;)</span>
+<span class="add">+        st.write(f&quot;### Product capacity vs dose: {prod}&quot;)</span>
+<span class="add">+        st.caption(&quot;Solid lines: the highest concentrate value the product controls at each dose (bounded by its &quot;</span>
+<span class="add">+                   &quot;maximum limit). Dotted lines: this water&#x27;s concentrate. Where a solid line crosses its dotted &quot;</span>
+<span class="add">+                   &quot;line is the required dose for that index.&quot;)</span>
+<span class="ctx">         recipe = self.formulations[prod]</span>
+<span class="del">-        keys = [proj[&quot;gov_key&quot;], &quot;CaSO4&quot;, &quot;BaSO4&quot;, &quot;SrSO4&quot;, &quot;CaF2&quot;, &quot;Si(OH)4&quot;]</span>
+<span class="del">-        perf = []</span>
+<span class="add">+        ic = proj[&quot;idx_conc&quot;]</span>
+<span class="add">+        ca_c, ph_c = proj[&quot;conc_ions&quot;].get(&#x27;Ca&#x27;, 0.0), ic[&quot;_pH&quot;]</span>
+<span class="add">+        series = []</span>
+<span class="add">+        if ic.get(proj[&quot;gov_key&quot;]) is not None:</span>
+<span class="add">+            series.append((proj[&quot;gov_key&quot;], proj[&quot;gov_key&quot;], ic[proj[&quot;gov_key&quot;]]))</span>
+<span class="add">+        for salt, key in ((&quot;CaSO4&quot;, &quot;Ratio_CaSO4&quot;), (&quot;Si(OH)4&quot;, &quot;Ratio_SiOH4&quot;)):</span>
+<span class="add">+            if ic[key] &gt; 0:</span>
+<span class="add">+                series.append((salt, f&quot;{salt} (log10 ratio)&quot;, math.log10(ic[key])))</span>
+<span class="add">+        rows = []</span>
+<span class="ctx">         for i in range(0, int(MAX_DOSE_PPM / DOSE_STEP_PPM) + 1):</span>
+<span class="ctx">             d = i * DOSE_STEP_PPM</span>
+<span class="del">-            eff = calculate_effective_scaling(proj[&quot;idx_conc&quot;], recipe, d)</span>
+<span class="del">-            perf.append({&quot;Dose (ppm)&quot;: d, **{k: eff.get(k) for k in keys if eff.get(k) is not None}})</span>
+<span class="del">-        dfp = pd.DataFrame(perf)</span>
+<span class="add">+            row = {&quot;Dose (ppm)&quot;: d}</span>
+<span class="add">+            for salt, label, _v in series:</span>
+<span class="add">+                row[label] = product_capacity(prod, recipe, salt, d, ca_c, ph_c)</span>
+<span class="add">+            rows.append(row)</span>
+<span class="add">+        dfp = pd.DataFrame(rows)</span>
+<span class="ctx">         fig = px.line(dfp, x=&quot;Dose (ppm)&quot;, y=[c for c in dfp.columns if c != &quot;Dose (ppm)&quot;])</span>
+<span class="del">-        fig.add_hline(y=0, line_dash=&quot;dash&quot;, line_color=&quot;green&quot;, annotation_text=&quot;Saturation (SI = 0)&quot;)</span>
+<span class="add">+        for _salt, label, v in series:</span>
+<span class="add">+            fig.add_hline(y=v, line_dash=&quot;dot&quot;, annotation_text=f&quot;{label}: this water&quot;)</span>
+<span class="ctx">         fig.add_vline(x=dose, line_dash=&quot;dash&quot;, line_color=&quot;red&quot;, annotation_text=f&quot;Finalised dose ({dose:g} ppm)&quot;)</span>
+<span class="del">-        fig.update_layout(yaxis_title=&quot;Effective SI (heuristic)&quot;, xaxis_title=&quot;Product dose (mg/L on feed flow)&quot;,</span>
+<span class="del">-                          legend_title_text=&quot;Index / salt&quot;, height=500)</span>
+<span class="add">+        fig.update_layout(yaxis_title=&quot;Index the product can control&quot;, xaxis_title=&quot;Product dose (mg/L on feed flow)&quot;,</span>
+<span class="add">+                          legend_title_text=&quot;Product capacity&quot;, height=500)</span>
+<span class="ctx">         st.plotly_chart(fig, use_container_width=True)</span>
+<span class="ctx">         with st.expander(&quot;Assumptions and disclaimer&quot;):</span></pre></details></div>
+<div class='item'><b>New warning text</b> (shown with the other warnings and printed in the report): <i>'Acid was increased beyond the index target of 2.5 (treated pH 7.00) because no antiscalant could control the concentrate's CaCO3 index at the target.'</i></div>
+<h2 id='C'>Part C: keep as you built it</h2><div class='warn'><ul><li><b>Finalise dose band of ±1 mg/L around the required dose</b>, and your report wording for doses below the required dose. Our code keeps the finalise input at or above the required dose; do not copy that part.</li><li><b>Admin-only custom formulations</b> via your user roles. Our admin-code check (<code>st.secrets['projection_admin_code']</code>) does not apply to Flux.</li><li>Your server-side input validation, authenticated report downloads, IST timestamps and other Flux-specific features.</li></ul></div>
+<h2 id='D'>Part D: check your result</h2><p>Enter these on the New Analysis form (feed flow 10 m³/h, rejection 99 %, permeate pH 6.0, BWRO, auto-acid on with target 2.5, H2SO4 unless stated; ions not listed are the form defaults). Your values should match to the last digit shown. Then run <code>python -m pytest tests/</code> on our repository copy: 39 tests, including the PHREEQC reference checks.</p>
+<table><tr><th>Case</th><th>Inputs</th><th>Treated pH / acid mg/L</th><th>Conc. pH</th><th>Index</th><th>I (M)</th><th>CaSO4 / BaSO4 / SiO2 ratio</th><th>Viable products (mg/L)</th></tr>
+<tr><td>A</td><td>Default form values, balance on</td><td>7.50 / 0.0</td><td>8.01</td><td>LSI 1.975</td><td>0.1159</td><td>0.316 / 5.00 / 0.498</td><td>R 6196 4.5, R 3687 5, R 170 5.5, R 6863 6 (+2)</td></tr>
+<tr><td>B</td><td>Ca 200, HCO3 400, SO4 300, Ba 0.1, Sr 2.0, SiO2 30, Cl 400; pH 7.8, 30 C, 80 %; H2SO4; balance on</td><td>7.00 / 44.7</td><td>7.60</td><td>LSI 2.050</td><td>0.1554</td><td>0.798 / 16.11 / 1.143</td><td>R 6863 8</td></tr>
+<tr><td>B2</td><td>As B with HCl (33 %)</td><td>7.00 / 98.7</td><td>7.60</td><td>LSI 2.048</td><td>0.1561</td><td>0.706 / 14.66 / 1.143</td><td>R 6863 8</td></tr>
+<tr><td>C</td><td>Ca 10, Mg 3, HCO3 30, SO4 20, Cl 60, Na 40, Ba/Sr/F 0, CO2 5; pH 7.0; balance off</td><td>7.00 / 0.0</td><td>7.57</td><td>LSI -0.249</td><td>0.0126</td><td>0.010 / 0.00 / 0.503</td><td>R 4001 1, R 4002 1, R 428 ID 1, R 428 I 1 (+6)</td></tr>
+<tr><td>E</td><td>Softened: Ca 0, Mg 0.5, Ba 0.15, Sr 3.0, HCO3 200, SO4 400, Cl 400; balance on</td><td>7.50 / 0.0</td><td>8.05</td><td>LSI n/a</td><td>0.1025</td><td>0.000 / 29.49 / 0.498</td><td>R 4001 1, R 4002 1, R 428 ID 1, R 428 I 1 (+6)</td></tr>
+<tr><td>H</td><td>Hot high silica: Ca 40, Mg 30, SiO2 60, HCO3 180, SO4 100, Cl 250, Na 200; pH 8.6, 35 C, 80 %; balance on</td><td>8.35 / 4.2</td><td>8.85</td><td>LSI 2.481</td><td>0.0752</td><td>0.094 / 4.61 / 1.907</td><td>none</td></tr>
+<tr><td>N</td><td>Gypsum, low carbonate: Ca 300, SO4 900, HCO3 15, Cl 400, Na 300; pH 6.8; balance on</td><td>6.80 / 0.0</td><td>7.32</td><td>LSI 0.335</td><td>0.1497</td><td>1.963 / 11.20 / 0.504</td><td>R 824 2.5, R 246 2.5, R 170 2.5, R 428 I 4 (+4)</td></tr>
+<tr><td>P</td><td>High calcium: Ca 400, Mg 80, HCO3 150, SO4 300, Cl 700, Na 200; pH 7.6; balance on</td><td>7.55 / 0.8</td><td>8.01</td><td>LSI 2.122</td><td>0.1787</td><td>0.847 / 4.90 / 0.498</td><td>R 170 8</td></tr>
+</table>
+<h2 id='E'>Part E: still needed from Chembond (no code change)</h2><ul><li>Real product maximum limits (<code>PRODUCT_LIMITS</code>) and calcium-tolerance thresholds (<code>CALCIUM_TOLERANCE_MGL</code>); then set <code>PRODUCT_LIMITS_ARE_PLACEHOLDERS = False</code>.</li><li>Confirm R 4001 HEDP (sheet: 6.6 % active from 10 % raw material = 66 %, other products use 55 %).</li><li>Product SG and prices (<code>PRODUCT_SG</code>, <code>PRODUCT_PRICE_PER_KG</code>) for L/h and cost ranking.</li></ul>
+<p class='sub'>Generated 17 Dec 2026 from projection_engine.py v2.0.0 and v2.1.0.</p></body></html>
