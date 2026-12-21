@@ -126,7 +126,8 @@ class EngineV22Tests(SimpleTestCase):
         self.assertEqual(engine._limit_label(), 'Product max')
 
 
-# Part D of "Flux_v2.1.0_Change_Guide" (engine v2.1.0, 17 Dec 2026), unchanged in v2.2.0. Inputs as entered on the
+# Part D of "Flux_v2.1.0_Change_Guide" (engine v2.1.0, 17 Dec 2026). v2.2.0 [D9] changes only the recommendations of
+# E (barite 29.5x now needs 3.5-7 mg/L instead of 1 mg/L) and N (R 824 needs 3.0 mg/L for barite). Inputs as entered on the
 # New Analysis form: feed flow 10 m3/h, rejection 99 %, BWRO, auto-acid on with target 2.5, H2SO4 unless stated;
 # ions not listed are the form defaults (engine.DEFAULT_IONS).
 BENCHMARK_COMMON_INPUTS = dict(feed_flow_m3_hr=10, feed_temp_c=25, recovery_pct=75, salt_rejection_pct=99,
@@ -159,10 +160,10 @@ PART_D = {
     'C': (7.00, 0.0, 7.57, -0.249, 0.0126, (0.010, 0.00, 0.503),
           [('R 4001', 1), ('R 4002', 1), ('R 428 ID', 1), ('R 428 I', 1)], 10),
     'E': (7.50, 0.0, 8.05, None, 0.1025, (0.000, 29.49, 0.498),
-          [('R 4001', 1), ('R 4002', 1), ('R 428 ID', 1), ('R 428 I', 1)], 10),
+          [('R 170', 3.5), ('R 3687', 3.5), ('R 6196', 4), ('R 6863', 4)], 9),
     'H': (8.35, 4.2, 8.85, 2.481, 0.0752, (0.094, 4.61, 1.907), [], 0),
     'N': (6.80, 0.0, 7.32, 0.335, 0.1497, (1.963, 11.20, 0.504),
-          [('R 824', 2.5), ('R 246', 2.5), ('R 170', 2.5), ('R 428 I', 4)], 8),
+          [('R 170', 2.5), ('R 824', 3), ('R 246', 3), ('R 428 I', 4)], 8),
     'P': (7.55, 0.8, 8.01, 2.122, 0.1787, (0.847, 4.90, 0.498), [('R 170', 8)], 1),
 }
 
@@ -261,6 +262,22 @@ class AdapterTests(SimpleTestCase):
                                  is_custom=True)
         self.assertEqual(svc.display_name(custom), engine.CUSTOM_BLEND_NAME)
         self.assertEqual(svc.comparison_data(proj, custom, 6.0)['product'], engine.CUSTOM_BLEND_NAME)
+
+    def test_charts_have_two_panels_safe_bands_and_capped_axes(self):  # [D11]
+        proj = svc.run_analysis_projection(benchmark_analysis('B'), CATALOG)
+        option = proj['options'][0]
+        data = svc.comparison_data(proj, option['product'], option['dose'])
+        index, salts = data['panels']
+        self.assertEqual((index['keys'], index['safe']), (['LSI', 'SDSI'], 50.0))
+        self.assertEqual(salts['safe'], 5.0)
+        self.assertLess(salts['ymax'], max(salts['series']['before']))   # barite 1372 % is cut ...
+        self.assertGreater(salts['ymax'], 3 * salts['safe'])             # ... so the 5 % band stays visible
+        self.assertGreater(data['mass_ymax'], data['danger_kg_day'])
+        softened = svc.run_analysis_projection(benchmark_analysis('E'), CATALOG)
+        base = svc.baseline_chart_data(softened)
+        self.assertEqual([p['group'] for p in base['panels']], ['salts'])  # no LSI: one panel, no LSI wording
+        self.assertNotIn('LSI', base['safe_label'])
+        self.assertEqual(len(base['panels'][0]['colours']), len(base['panels'][0]['keys']))
 
     def test_efficiency_grid_contains_no_recipe(self):
         grid = svc.efficiency_grid(engine.FORMULATIONS['Kem Watreat R 4001'], 5.0)

@@ -27,6 +27,11 @@ v2.2.0 changes (go-live review of 21 Dec 2026):
   [D7] Concentrates above 120,000 mg/L TDS are rejected with a message instead of a calculation error.
   [D8] Product limits and calcium tolerances adopted as the design values (published ranges for each
        chemistry class); product SG estimated from Chembond's formulation sheet; "placeholder" removed.
+  [D9] BaSO4 / SrSO4 / CaF2 get a dose response like LSI, CaSO4 and silica: inhibition factors refitted per raw
+       material (the v1 values were 2-24x too weak for the product limits) and the product's capacity at the dose
+       is checked in product selection and drawn on the curve (smooth, no step at 1 mg/L).
+  [D10] Negative LSI / S&DSI (water below saturation) is shown as 0 = no scaling tendency in reports, tables and
+       charts; the LSI safe-zone line is drawn only when the water has an LSI.
 
 v2.1.0 changes (review of 17 Dec 2026, verified against PHREEQC before release):
   [C1] Carbonate chemistry uses activity coefficients and ion pairing: dissolved CO2, acid dose and
@@ -201,20 +206,23 @@ CATALOG_ORDER = [
     "Kem Watreat R 246", "Kem Watreat R 6863", "Kem Watreat R 170", "Kem Watreat R 3687",
 ]
 
-# Heuristic inhibition factors (unchanged from v1 - still need calibration, see [M11])
+# Inhibition factors per mg/L of active acid. LSI / CaSO4 / silica: heuristic v1 values (CaSO4 homopolymer 3.0  [C3]).
+# BaSO4 / SrSO4 / CaF2  [D9]: the v1 values were 2-24x too weak for the product limits (R 4001 could not hold barite
+# at its 40x limit even at 8 mg/L). Refitted per raw material so each catalogue product reaches 90 % of its
+# rated limit at about 4 mg/L (3-5 mg/L; the low-active R 428 ID and R 4002 at 6-8 mg/L).
 _KF_SALTS = ["LSI", "SDSI", "CaCO3", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4", "SiO2"]
-def _kf(lsi, caso4, ba_sr, caf2, si):
-    return dict(zip(_KF_SALTS, [lsi, lsi, lsi, caso4, ba_sr, ba_sr, caf2, si, si]))
-K_FACTORS = {
-    "pbtc": _kf(3.50, 1.50, 0.50, 0.50, 0.0),
-    "detmpa": _kf(2.20, 3.00, 4.50, 1.50, 0.0),
-    "hedp": _kf(2.65, 2.20, 0.80, 1.50, 0.0),
-    "atmp": _kf(2.80, 1.80, 1.00, 1.20, 0.0),
-    "homopolymer": _kf(1.00, 3.00, 0.50, 0.50, 0.20),   # gypsum 1.5 -> 3.0 (literature)  [C3]
-    "copolymer": _kf(1.40, 2.80, 3.00, 1.80, 1.50),
-    "terpolymer": _kf(1.88, 2.50, 2.50, 2.00, 3.50),
-    "pma": _kf(2.50, 3.50, 1.50, 1.00, 0.0),
-    "smbs": _kf(0.0, 0.0, 0.0, 0.0, 0.0),
+def _kf(lsi, caso4, ba, sr, caf2, si):
+    return dict(zip(_KF_SALTS, [lsi, lsi, lsi, caso4, ba, sr, caf2, si, si]))
+K_FACTORS = {               # LSI   CaSO4  BaSO4  SrSO4  CaF2  silica
+    "pbtc":        _kf(3.50, 1.50, 3.0, 3.0, 3.0, 0.0),
+    "detmpa":      _kf(2.20, 3.00, 11.2, 7.3, 9.9, 0.0),
+    "hedp":        _kf(2.65, 2.20, 12.1, 8.7, 14.1, 0.0),
+    "atmp":        _kf(2.80, 1.80, 7.6, 4.9, 7.3, 0.0),
+    "homopolymer": _kf(1.00, 3.00, 3.8, 2.4, 3.4, 0.20),   # gypsum 1.5 -> 3.0 (literature)  [C3]
+    "copolymer":   _kf(1.40, 2.80, 18.8, 15.0, 11.7, 1.50),
+    "terpolymer":  _kf(1.88, 2.50, 5.2, 3.4, 5.0, 3.50),
+    "pma":         _kf(2.50, 3.50, 4.9, 0.4, 3.0, 0.0),
+    "smbs":        _kf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 }
 POLYMERS = ["homopolymer", "copolymer", "terpolymer", "pma"]
 
@@ -780,7 +788,7 @@ def calculate_effective_scaling(raw_data, recipe, dose_ppm, ca_conc_mgL=0.0, con
 
 def product_capacity(product, recipe, salt, dose_ppm, ca_conc_mgL=0.0, conc_ph=8.0, limits_table=None):
     """Highest concentrate index the product can control at this dose  [C2].
-    salt: "LSI"/"SDSI" (index), "CaSO4" or "Si(OH)4" (log10 saturation ratio).
+    salt: "LSI"/"SDSI" (index), "CaSO4", "BaSO4", "SrSO4", "CaF2" or "Si(OH)4" (log10 saturation ratio).
     1) k-factor model: largest raw SI whose effective SI stays at or below the acceptance threshold
        (0.5 for LSI/S&DSI, 0.021 for salts);
     2) bounded by the product maximum limit with a smooth ceiling (soft minimum):
@@ -789,8 +797,8 @@ def product_capacity(product, recipe, salt, dose_ppm, ca_conc_mgL=0.0, conc_ph=8
     lim = (limits_table or PRODUCT_LIMITS).get(product, DEFAULT_PRODUCT_LIMITS)
     if salt in _LSI_KEYS:
         cap, thr, kf_salt = lim["LSI"], LSI_SAFE_LIMIT, salt if salt in K_FACTORS["hedp"] else "LSI"
-    elif salt == "CaSO4":
-        cap, thr, kf_salt = math.log10(lim["CaSO4"]), SALT_SAFE_SI, "CaSO4"
+    elif salt in ("CaSO4", "BaSO4", "SrSO4", "CaF2"):        # [D9]
+        cap, thr, kf_salt = math.log10(lim[salt]), SALT_SAFE_SI, salt
     else:
         cap, thr, kf_salt = math.log10(lim["SiO2"]), SALT_SAFE_SI, "Si(OH)4"
     rec = active_recipe(recipe)
@@ -828,6 +836,9 @@ def check_product_limits(product, conc_indices, gov_key, limits_table=None):
             val = conc_indices.get(ratio_key, 0.0)
             rows.append((key, val, lim[key], val <= lim[key]))
     return rows
+
+
+_CAPACITY_SALTS = ("BaSO4", "SrSO4", "CaF2")
 
 
 def run_expert_simulation(conc_indices, conc_ions, formulations, gov_key="LSI", prices=None, sg=None):
@@ -871,6 +882,12 @@ def run_expert_simulation(conc_indices, conc_ions, formulations, gov_key="LSI", 
                     if residual > 0.5:
                         ok = False
                         break
+            if ok:   # BaSO4 / SrSO4 / CaF2 judged on saturation against the capacity at this dose  [M12][D9]
+                for salt in _CAPACITY_SALTS:
+                    r = conc_indices[f"Ratio_{salt}"]
+                    if r > 1.0 and math.log10(r) > product_capacity(prod, recipe, salt, dose, ca_conc, conc_ph):
+                        ok = False
+                        break
             if ok:
                 found = dose
                 break
@@ -888,6 +905,13 @@ def run_expert_simulation(conc_indices, conc_ions, formulations, gov_key="LSI", 
                     if raw_si > c and raw_mass * (raw_si - c) / raw_si > 0.5:
                         blocking.append(salt)
                         detail.append(f"{salt} ratio {10 ** raw_si:.2f} > capacity {10 ** c:.2f}")
+            for salt in _CAPACITY_SALTS:
+                r = conc_indices[f"Ratio_{salt}"]
+                if r > 1.0:
+                    c = product_capacity(prod, recipe, salt, MAX_DOSE_PPM, ca_conc, conc_ph)
+                    if math.log10(r) > c:
+                        blocking.append(salt)
+                        detail.append(f"{salt} ratio {r:.2f} > capacity {10 ** c:.2f}")
             rejections.append({"Product": prod, "Blocking": blocking,
                                "Reason": f"Needs more than {MAX_DOSE_PPM:g} ppm: at {MAX_DOSE_PPM:g} ppm " + "; ".join(detail)})
             continue
@@ -1115,13 +1139,17 @@ MASS_CAPTION = ("This graph evaluates the stoichiometry of the limiting reactant
                 "physical worst-case mass (kg/day) that could deposit in the membrane array. Values mapped to 0.0 "
                 "indicate the antiscalant extended the induction time beyond the operational residence time of the vessel.")
 SALT_SAFE_PCT = round((10 ** SALT_SAFE_SI - 1.0) * 100.0, 1)   # 5 %: saturation ratio 1.05
-SAFE_ZONE_LABEL = f"Safe Zone (LSI / S&DSI {LSI_SAFE_LIMIT * 100:g} %, salts {SALT_SAFE_PCT:g} %)"
-_LIMIT_SALTS = ("BaSO4", "SrSO4", "CaF2")      # judged against the product limit, as in product selection  [M12]
 
 
 def _curve_value(key, v):
-    """Curve as the original: salts undersaturated (log ratio below 0) are drawn at 0; LSI / S&DSI as calculated."""
-    return v if (v is None or key in ("LSI", "SDSI")) else max(0.0, v)
+    """Curve values: below saturation is drawn at 0 = no scaling tendency (no negative saturation)  [D10]."""
+    return None if v is None else max(0.0, v)
+
+
+def display_index(v):
+    """LSI / S&DSI as shown in reports and tables: a negative value (water below saturation) is shown as 0,
+    meaning no scaling tendency  [D10]. The calculation itself keeps the signed value."""
+    return None if v is None else max(0.0, v)
 
 
 def _round_or_none(v, nd):
@@ -1150,28 +1178,80 @@ def safe_zone_pct(key):
 
 def effective_index(proj, product, recipe, key, dose):
     """Concentrate index left after `dose` mg/L of the product (the original "Effective Saturation Index"), on the
-    same basis as product selection: for LSI / S&DSI, CaSO4 and silica the bounded product capacity gained at this
-    dose is subtracted; BaSO4, SrSO4 and CaF2 are controlled (0) from the minimum dose when the concentrate is within
-    the product's maximum limit, as product selection judges them  [M12]. Undersaturated values are returned as is."""
+    same basis as product selection: the bounded product capacity gained at this dose is subtracted  [C2][D9].
+    Undersaturated values are returned as is."""
     ic = proj["idx_conc"]
     v = _index_si(ic, key)
     if v is None or v <= 0:
         return v
-    if key in _LIMIT_SALTS:
-        lim = PRODUCT_LIMITS.get(product, DEFAULT_PRODUCT_LIMITS)[key]
-        return 0.0 if (dose >= MIN_DOSE_PPM - 1e-9 and 10 ** v <= lim) else v
     ca, ph = proj["conc_ions"].get('Ca', 0.0), ic["_pH"]
     held = (product_capacity(product, recipe, key, dose, ca, ph)
             - product_capacity(product, recipe, key, 0.0, ca, ph))
     return max(0.0, v - held)
 
 
+PANEL_TITLES = {"index": "Calcium carbonate (LSI / S&DSI x 100)", "salts": "Other salts (% above saturation)"}
+SAFE_LEGEND = (f"Safe zone (LSI / S&DSI {LSI_SAFE_LIMIT:g} or below; salts {SALT_SAFE_PCT:g} % or less above saturation)")
+
+
+def safe_legend(panels):
+    """Safe-zone legend text for the panels actually drawn."""
+    parts = {"index": f"LSI / S&DSI {LSI_SAFE_LIMIT:g} or below", "salts": f"salts {SALT_SAFE_PCT:g} % or less above saturation"}
+    return "Safe zone (" + "; ".join(parts[p["group"]] for p in panels) + ")"
+
+
+def risk_colour(v, safe, top):
+    """Bar colour by risk  [D11]: green inside the safe zone, then yellow -> red the further above it."""
+    if v <= safe:
+        return "#2ecc71"
+    t = min(1.0, (v - safe) / max(top - safe, 1e-9))
+    a, b = (241, 196, 15), (231, 76, 60)
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def axis_top(values, floor):
+    """Top of a bar-chart axis  [D11]. When one bar is more than 3x the next, the axis is capped so the other bars
+    and the safe zone stay readable; that bar is drawn cut, with its real value printed above it."""
+    v = sorted((x for x in values if x is not None), reverse=True)
+    second = max(v[1] if len(v) > 1 else 0.0, floor)
+    if v and v[0] > 3.0 * second:
+        return _nice_ceil(second * 1.6)
+    return _nice_ceil(max(v[0] if v else 0.0, floor) * 1.18)
+
+
+def _nice_ceil(x):
+    """Round an axis top up to a tidy value (1, 1.2, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8 x 10^n)."""
+    if x <= 0:
+        return 1.0
+    e = 10 ** math.floor(math.log10(x))
+    return round(next(m * e for m in (1, 1.2, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8, 10) if m * e >= x - 1e-12), 6)
+
+
+def split_panels(keys, series):
+    """Two panels with their own scale  [D11]: calcium carbonate (LSI / S&DSI x 100, safe zone 50 %) and the other
+    salts (% above saturation, safe zone 5 %). series: {name: values aligned with keys}."""
+    panels = []
+    for group, safe, floor in (("index", LSI_SAFE_LIMIT * 100.0, 60.0), ("salts", SALT_SAFE_PCT, 20.0)):
+        ks = [k for k in keys if (k in ("LSI", "SDSI")) == (group == "index")]
+        if not ks:
+            continue
+        vals = {name: [v[keys.index(k)] for k in ks] for name, v in series.items()}
+        top = axis_top([x for vs in vals.values() for x in vs] + [safe], floor)
+        panels.append({"group": group, "title": PANEL_TITLES[group], "keys": ks, "series": vals, "safe": safe,
+                       "ymax": top})
+    return panels
+
+
 def baseline_potential(proj):
     """"Baseline Scaling Potential Before Antiscalant Addition (%)" - treated concentrate, before antiscalant."""
     ic = proj["idx_conc"]
     keys = [k for k in COMPARISON_KEYS if _index_si(ic, k) is not None]
-    return {"keys": keys, "pct": [round(scaling_pct(k, _index_si(ic, k)), 2) for k in keys],
-            "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL}
+    pct = [round(scaling_pct(k, _index_si(ic, k)), 2) for k in keys]
+    panels = split_panels(keys, {"pct": pct})
+    for p in panels:   # risk colours computed once, used by the report, the app and Flux
+        p["colours"] = [risk_colour(v, p["safe"], p["ymax"]) for v in p["series"]["pct"]]
+    return {"keys": keys, "pct": pct, "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": safe_legend(panels),
+            "panels": panels}
 
 
 def treatment_comparison(proj, product, recipe, dose):
@@ -1186,10 +1266,10 @@ def treatment_comparison(proj, product, recipe, dose):
     after_label = (f"With {acid} + {product} ({dose:g} ppm)" if proj["acid_dose_ppm"] > 0
                    else f"With {product} ({dose:g} ppm)")
 
-    def shown(k, v):  # table: index for LSI / S&DSI, saturation ratio for salts
+    def shown(k, v):  # table: index for LSI / S&DSI (0 = no scaling tendency), saturation ratio for salts
         if v is None:
             return None
-        return round(v, 3) if k in ("LSI", "SDSI") else round(10 ** v, 3)
+        return round(display_index(v), 3) if k in ("LSI", "SDSI") else round(10 ** v, 3)
 
     gov = proj["gov_key"]
     m_before = {r["Salt"]: r["kg/day"] for r in proj["precip_raw"]}
@@ -1202,27 +1282,30 @@ def treatment_comparison(proj, product, recipe, dose):
             m_after.append(0.0)
             continue
         a = after.get(key) if key in after else effective_index(proj, product, recipe, key, dose)
-        if key in _LIMIT_SALTS:
-            m_after.append(0.0 if not a else m_treated[s])
-        else:   # uncontrolled share above the accepted level, as product selection's residual  [C2]
-            m_after.append(m_treated[s] * max(0.0, (a or 0.0) - safe) / t_si)
+        m_after.append(m_treated[s] * max(0.0, (a or 0.0) - safe) / t_si)   # uncontrolled share above the accepted level
     curve_keys = [k for k in keys if _index_si(ic, k) is not None]
+    before_pct = [round(scaling_pct(k, before[k]), 2) for k in keys]
+    after_pct = [round(scaling_pct(k, after[k]), 2) for k in keys]
+    panels = split_panels(keys, {"before": before_pct, "after": after_pct})
     return {
         "product": product, "dose": dose, "keys": keys,
         "before_label": "Before Treatment", "after_label": after_label,
-        "before_pct": [round(scaling_pct(k, before[k]), 2) for k in keys],
-        "after_pct": [round(scaling_pct(k, after[k]), 2) for k in keys],
-        "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL,
+        "before_pct": before_pct, "after_pct": after_pct,
+        "panels": panels,                                                              # [D11]
+        "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": safe_legend(panels),
         "table": [{"parameter": k, "before": shown(k, before[k]), "after": shown(k, after[k])} for k in keys],
         "mass_salts": MASS_SALTS,
         "mass_before": [round(m_before[s], 4) for s in MASS_SALTS],
         "mass_after": [round(v, 4) for v in m_after],
         "danger_kg_day": round(1.0 * proj["conc_flow_m3h"] * 24.0 / 1000.0, 4),   # 1 mg/L in the concentrate
         "mass_caption": MASS_CAPTION,
+        "mass_ymax": axis_top([m_before[s] for s in MASS_SALTS] + m_after,
+                              3.0 * proj["conc_flow_m3h"] * 24.0 / 1000.0),          # [D11]
         "curve_doses": CURVE_DOSES,
         "curve": [{"label": k, "values": [_round_or_none(_curve_value(k, effective_index(proj, product, recipe, k, d)), 3)
                                           for d in CURVE_DOSES]} for k in curve_keys],
-        "lsi_safe": LSI_SAFE_LIMIT, "salt_safe": SALT_SAFE_SI,
+        "lsi_safe": LSI_SAFE_LIMIT if any(k in ("LSI", "SDSI") for k in curve_keys) else None,   # [D10]
+        "salt_safe": SALT_SAFE_SI,
     }
 
 
@@ -1237,7 +1320,8 @@ ASSUMPTIONS = [
     "Antiscalant dose response: raw-material k-factor model (actives on acid basis), bounded by each product's maximum limit, "
     "with a calcium-tolerance correction for ATMP, HEDP, homopolymer, PMA and DETMPA.",
     "Before Treatment = concentrate without acid or antiscalant. Safe zone = the level product selection accepts after "
-    "antiscalant: LSI / S&DSI 0.5; other salts saturation ratio 1.05, or BaSO4 / SrSO4 / CaF2 within the product's limit.",
+    "antiscalant: LSI / S&DSI 0.5; other salts saturation ratio 1.05. A negative LSI / S&DSI (water below saturation) is "
+    "shown as 0 = no scaling tendency.",
     "Precipitable mass is a worst-case equilibrium estimate; inhibition keeps salts in solution rather than removing them.",
     "Not valid for concentrate ionic strength above 0.5 M (seawater) without a Pitzer model.",
 ]
@@ -1268,99 +1352,120 @@ def _recipe_for(product, recipe=None):
     return recipe if recipe else FORMULATIONS.get(product)
 
 
+_BEFORE, _AFTER, _SAFE = "#e74c3c", "#3498db", "#2ecc71"
+
+
+def _style(ax):
+    ax.grid(axis="y", color="#e6e6e6")
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+
+def _draw_bars(ax, keys, series, top, fmt):
+    """Grouped bars; a bar above the axis top is cut (white break mark) with its real value above it  [D11].
+    series: list of (values, colour or list of colours)."""
+    n = len(series)
+    w = 0.8 / n
+    for j, (vals, col) in enumerate(series):
+        for i, v in enumerate(vals):
+            x = i - 0.4 + w * (j + 0.5)
+            shown = min(v, top * 0.97)
+            ax.bar(x, shown, w * 0.92, color=col[i] if isinstance(col, list) else col, zorder=2)
+            if v > top * 0.97:
+                ax.plot([x - w * 0.46, x + w * 0.46], [top * 0.86, top * 0.89], color="white", lw=3, zorder=3)
+                ax.text(x, top * 0.99, fmt(v), ha="center", va="bottom", fontsize=8, color="#333", fontweight="bold",
+                        zorder=4, clip_on=False)
+            else:
+                ax.text(x, shown + top * 0.012, fmt(v), ha="center", fontsize=7.5, color="#333", zorder=4)
+    ax.set_ylim(0, top)
+    ax.set_xticks(range(len(keys)))
+    ax.set_xticklabels(keys)
+    _style(ax)
+
+
+def _pct(v):
+    return f"{v:.0f}%" if (v >= 1 or v == 0) else f"{v:.1f}%"
+
+
 def _chart_png(kind, proj, comparison=None):
     """Report charts in memory with matplotlib, original titles and colours  [B6][D2]. Returns PNG bytes or None.
-    kind: "baseline" (proj only) or "before_after", "mass", "curve" (need treatment_comparison())."""
+    kind: "baseline" (proj only) or "before_after", "mass", "curve" (need treatment_comparison()).
+    Bar charts: calcium carbonate and the other salts in two panels with their own scale, the safe zone as a green
+    band behind the bars, and a dominant bar cut with its value printed  [D11]."""
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        from matplotlib.colors import LinearSegmentedColormap
         from matplotlib.lines import Line2D
         from matplotlib.patches import Patch
     except Exception:
         return None
     if kind != "baseline" and not comparison:
         return None
-    fig, ax = plt.subplots(figsize=(7.5, 3.6 if kind != "curve" else 4.2), dpi=150)
-    safe = Line2D([0], [0], color="#2ecc71", lw=2, ls="--")
-
-    def safe_marks(keys, safe_pct):
-        for i, y in enumerate(safe_pct):
-            ax.hlines(y, i - 0.45, i + 0.45, colors="#2ecc71", linestyles="--", lw=2, zorder=3)
-
-    try:
+    if kind in ("baseline", "before_after"):
+        data = baseline_potential(proj) if kind == "baseline" else comparison
+        panels = data["panels"]
+        fig, axes = plt.subplots(1, len(panels), figsize=(7.5, 3.6), dpi=150, squeeze=False,
+                                 gridspec_kw={"width_ratios": [max(len(p["keys"]), 2) for p in panels]})
+        for ax, p in zip(axes[0], panels):
+            ax.axhspan(0, p["safe"], color=_SAFE, alpha=0.22, zorder=0)
+            ax.axhline(p["safe"], color=_SAFE, lw=1.6, zorder=1)
+            if kind == "baseline":
+                series = [(p["series"]["pct"], p["colours"])]
+            else:
+                series = [(p["series"]["before"], _BEFORE), (p["series"]["after"], _AFTER)]
+            _draw_bars(ax, p["keys"], series, p["ymax"], _pct)
+            ax.set_title(p["title"], fontsize=8.5, pad=12)
+        axes[0][0].set_ylabel("Scaling Potential (%)")
+        safe_patch = Patch(facecolor=_SAFE, alpha=0.35, edgecolor=_SAFE)
         if kind == "baseline":
-            data = baseline_potential(proj)
-            keys, vals = data["keys"], data["pct"]
-            top = max(vals + [60.0])
-            cmap = LinearSegmentedColormap.from_list("gyr", ["#2ecc71", "#f1c40f", "#e74c3c"])
-            ax.bar(keys, vals, color=[cmap(v / top) for v in vals], alpha=0.9)
-            for i, v in enumerate(vals):
-                ax.text(i, v + top * 0.015, f"{v:.1f}%", ha="center", fontsize=7.5, color="#333")
-            safe_marks(keys, data["safe_pct"])
-            ax.legend(handles=[safe], labels=[data["safe_label"]], fontsize=7.5, frameon=False, loc="upper right")
-            ax.set_title("Baseline Scaling Potential Before Antiscalant Addition (%)", fontsize=11)
-            ax.set_ylabel("Scaling Potential (%)")
-        elif kind == "before_after":
-            c = comparison
-            keys, x = c["keys"], range(len(c["keys"]))
-            top = max(c["before_pct"] + c["after_pct"] + [60.0])
-            ax.bar([i - 0.2 for i in x], c["before_pct"], 0.4, color="#e74c3c")
-            ax.bar([i + 0.2 for i in x], c["after_pct"], 0.4, color="#3498db")
-            for i in x:
-                ax.text(i - 0.2, c["before_pct"][i] + top * 0.015, f"{c['before_pct'][i]:.0f}%", ha="center", fontsize=7)
-                ax.text(i + 0.2, c["after_pct"][i] + top * 0.015, f"{c['after_pct'][i]:.0f}%", ha="center", fontsize=7)
-            ax.set_xticks(list(x))
-            ax.set_xticklabels(keys)
-            safe_marks(keys, c["safe_pct"])
-            ax.legend(handles=[Patch(color="#e74c3c"), Patch(color="#3498db"), safe],
-                      labels=[c["before_label"], c["after_label"], c["safe_label"]], fontsize=7, frameon=False,
-                      loc="upper right")
-            ax.set_title("Scaling Intensity Before vs After Treatment (%)", fontsize=11)
-            ax.set_ylabel("Scaling Potential (%)")
-        elif kind == "mass":
-            c = comparison
-            salts, x = c["mass_salts"], range(len(c["mass_salts"]))
-            ax.bar([i - 0.2 for i in x], c["mass_before"], 0.4, color="#e67e22")
-            ax.bar([i + 0.2 for i in x], c["mass_after"], 0.4, color="#27ae60")
-            top = max(c["mass_before"] + c["mass_after"] + [c["danger_kg_day"], 1e-6])
-            for i in x:
-                for dx, v in ((-0.2, c["mass_before"][i]), (0.2, c["mass_after"][i])):
-                    ax.text(i + dx, v + top * 0.015, f"{v:.2f}" if v < 10 else f"{v:.1f}", ha="center", fontsize=7)
-            ax.set_xticks(list(x))
-            ax.set_xticklabels(salts)
-            ax.axhline(c["danger_kg_day"], color="red", ls="--", lw=1.3)
-            ax.legend(handles=[Patch(color="#e67e22"), Patch(color="#27ae60"), Line2D([0], [0], color="red", ls="--")],
-                      labels=[c["before_label"], c["after_label"], "Dangerous Mass Threshold"], fontsize=7,
-                      frameon=False, loc="upper right")
-            ax.set_title("Worst-Case Precipitate Mass at Risk (kg/day)", fontsize=11)
-            ax.set_ylabel("Mass (kg/day)")
-        else:  # curve
-            c = comparison
-            colors = {"LSI": "#e74c3c", "SDSI": "#3498db", "CaSO4": "#f1c40f", "BaSO4": "#9b59b6",
-                      "SrSO4": "#1abc9c", "CaF2": "#e67e22", "Si(OH)4": "#34495e"}
-            for s in c["curve"]:
-                ax.plot(c["curve_doses"], [v if v is not None else float("nan") for v in s["values"]],
-                        color=colors.get(s["label"], "#555"), lw=1.8, marker="o", ms=2.5, label=s["label"])
-            ax.axhline(c["lsi_safe"], color="green", ls="--", lw=1.3)
-            ax.axhline(c["salt_safe"], color="green", ls=":", lw=1.3)
-            ax.axvline(c["dose"], color="red", ls="--", lw=1.3)
-            handles, labels = ax.get_legend_handles_labels()
-            handles += [Line2D([0], [0], color="green", ls="--"), Line2D([0], [0], color="green", ls=":"),
-                        Line2D([0], [0], color="red", ls="--")]
-            labels += [f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})", f"Safe Zone - salts ({c['salt_safe']:.2f})",
-                       f"Selected Dose ({c['dose']:g} ppm)"]
-            ax.legend(handles, labels, title="Mineral Species", fontsize=7, title_fontsize=7.5, frameon=False,
-                      loc="upper left", bbox_to_anchor=(1.01, 1.0))
-            ax.set_title(f"Scaling Suppression Projection: {c['product']}", fontsize=11)
-            ax.set_xlabel("Product Dose (ppm)")
-            ax.set_ylabel("Effective Saturation Index (SI)")
-        ax.grid(axis="y", color="#e0e0e0")
-        ax.set_axisbelow(True)
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
+            fig.suptitle("Baseline Scaling Potential Before Antiscalant Addition (%)", fontsize=10.5)
+            fig.legend(handles=[safe_patch], labels=[data["safe_label"]], loc="lower center", fontsize=7, frameon=False)
+        else:
+            fig.suptitle("Scaling Intensity Before vs After Treatment (%)", fontsize=10.5)
+            fig.legend(handles=[Patch(color=_BEFORE), Patch(color=_AFTER), safe_patch],
+                       labels=[data["before_label"], data["after_label"], data["safe_label"]], loc="lower center",
+                       ncol=2, fontsize=7, frameon=False)
+        fig.tight_layout(rect=(0, 0.13 if kind == "before_after" else 0.07, 1, 0.94))
+    elif kind == "mass":
+        c = comparison
+        fig, ax = plt.subplots(figsize=(7.5, 3.4), dpi=150)
+        _draw_bars(ax, c["mass_salts"], [(c["mass_before"], "#e67e22"), (c["mass_after"], "#27ae60")], c["mass_ymax"],
+                   lambda v: f"{v:.2f}" if v < 10 else f"{v:.1f}")
+        ax.axhline(c["danger_kg_day"], color="red", ls="--", lw=1.4, zorder=3)
+        ax.legend(handles=[Patch(color="#e67e22"), Patch(color="#27ae60"), Line2D([0], [0], color="red", ls="--")],
+                  labels=[c["before_label"], c["after_label"],
+                          f"Dangerous Mass Threshold ({c['danger_kg_day']:.3f} kg/day = 1 mg/L)"],
+                  fontsize=7, frameon=False, loc="upper right")
+        ax.set_title("Worst-Case Precipitate Mass at Risk (kg/day)", fontsize=10.5, pad=14)
+        ax.set_ylabel("Mass (kg/day)")
         fig.tight_layout()
+    else:  # curve
+        c = comparison
+        fig, ax = plt.subplots(figsize=(7.5, 4.2), dpi=150)
+        colors = {"LSI": "#e74c3c", "SDSI": "#3498db", "CaSO4": "#f1c40f", "BaSO4": "#9b59b6",
+                  "SrSO4": "#1abc9c", "CaF2": "#e67e22", "Si(OH)4": "#34495e"}
+        for s in c["curve"]:
+            ax.plot(c["curve_doses"], [v if v is not None else float("nan") for v in s["values"]],
+                    color=colors.get(s["label"], "#555"), lw=1.8, marker="o", ms=2.5, label=s["label"])
+        handles, labels = ax.get_legend_handles_labels()
+        if c["lsi_safe"] is not None:
+            ax.axhline(c["lsi_safe"], color="green", ls="--", lw=1.3)
+            handles.append(Line2D([0], [0], color="green", ls="--"))
+            labels.append(f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})")
+        ax.axhline(c["salt_safe"], color="green", ls=":", lw=1.3)
+        ax.axvline(c["dose"], color="red", ls="--", lw=1.3)
+        handles += [Line2D([0], [0], color="green", ls=":"), Line2D([0], [0], color="red", ls="--")]
+        labels += [f"Safe Zone - salts ({c['salt_safe']:.2f})", f"Selected Dose ({c['dose']:g} ppm)"]
+        ax.legend(handles, labels, title="Mineral Species", fontsize=7, title_fontsize=7.5, frameon=False,
+                  loc="upper left", bbox_to_anchor=(1.01, 1.0))
+        ax.set_title(f"Scaling Suppression Projection: {c['product']}", fontsize=11)
+        ax.set_xlabel("Product Dose (ppm)")
+        ax.set_ylabel("Effective Saturation Index (SI)")
+        _style(ax)
+        fig.tight_layout()
+    try:
         buf = BytesIO()
         fig.savefig(buf, format="png", facecolor="white")
         return buf.getvalue()
@@ -1429,8 +1534,8 @@ def build_docx_report(proj, meta):
             r[1].text = "n/a" if row["before"] is None else f"{row['before']:.3f}"
             r[2].text = "n/a" if row["after"] is None else f"{row['after']:.3f}"
         doc.add_paragraph("Note: Values for Salts (CaSO4, BaSO4, etc.) represent the Ratio of IAP to Solubility Limit. A ratio "
-                          "greater than 1.0 indicates a scaling risk without intervention. LSI / S&DSI are indices; the safe "
-                          f"zone after antiscalant is LSI / S&DSI {LSI_SAFE_LIMIT:g} or below.")
+                          "greater than 1.0 indicates a scaling risk without intervention. LSI / S&DSI are indices (0 = no "
+                          f"scaling tendency); the safe zone after antiscalant is LSI / S&DSI {LSI_SAFE_LIMIT:g} or below.")
         doc.add_heading('Scaling Potential Comparative Analysis', level=2)
         img = _chart_png("before_after", proj, comp)
         if img:
@@ -1462,7 +1567,8 @@ def build_docx_report(proj, meta):
     for p, v, l, ok in check_product_limits(product, proj["idx_conc"], proj["gov_key"]):
         r = t.add_row().cells
         r[0].text = p if p in ("LSI", "SDSI") else (p + " (ratio)")
-        r[1].text, r[2].text, r[3].text = f"{v:.3f}", f"{l:g}", "Within limit" if ok else "EXCEEDS"
+        shown = display_index(v) if p in ("LSI", "SDSI") else v
+        r[1].text, r[2].text, r[3].text = f"{shown:.3f}", f"{l:g}", "Within limit" if ok else "EXCEEDS"
     doc.add_paragraph("Salt values are saturation ratios (ion activity product / solubility product); above 1.0 the "
                       "concentrate is supersaturated and relies on antiscalant inhibition."
                       + (" Product limits are placeholders pending Chembond test data." if PRODUCT_LIMITS_ARE_PLACEHOLDERS else ""))

@@ -157,7 +157,7 @@ class ProjectionViewTests(TestCase):
         html = response.content.decode()
         for heading in ('Thermodynamic Projection (Before vs After)', 'Scaling Potential Comparative Analysis',
                         'Daily Precipitate Mass at Risk (kg/day)', 'Extended Performance Curve Matrix',
-                        'View Comprehensive Kinetic Matrix', 'Dangerous Mass Threshold'):
+                        'View Comprehensive Kinetic Matrix', 'Dangerous Mass Threshold', 'beforeAfterPanels'):
             self.assertIn(heading, html)
         self.assertIn(engine._limit_label(), html)
         self.assertNotIn('placeholder', html.lower())

@@ -198,9 +198,11 @@
 
                             <h6>Baseline Scaling Potential Before Antiscalant Addition (%)</h6>
                             <p class="text-muted small">Treated concentrate before antiscalant. LSI / S&amp;DSI shown as
-                                index &times; 100; salts as % above saturation. Green dashes: the safe zone product
-                                selection works to ({{ baseline_chart.safe_label }}).</p>
-                            <canvas id="baselineChart" height="90"></canvas>
+                                index &times; 100; salts as % above saturation. Shaded green band: the safe zone
+                                product selection works to.</p>
+                            <p class="text-center font-weight-bold mb-1">Baseline Scaling Potential Before Antiscalant Addition (%)</p>
+                            <div id="baselinePanels" class="d-flex" style="height: 260px;"></div>
+                            <div class="small mb-3"><span class="mr-3"><span style="display:inline-block;width:12px;height:12px;background:rgba(46,204,113,0.45);vertical-align:middle" class="mr-1"></span>{{ baseline_chart.safe_label }}</span></div>
                         </div>
 
                         <div class="tab-pane fade" id="tab-projectx" role="tabpanel"
@@ -347,43 +349,81 @@
     <script src="{% static 'common/js/Chart.min.js' %}"></script>
     {{ baseline_chart|json_script:"baseline-data" }}
     <script>
-        // Original "Baseline Scaling Potential" chart (engine v2.2.0 [D2]). Chart.js 2.x: inline plugins go in `plugins`.
         var base = JSON.parse(document.getElementById('baseline-data').textContent);
-        var baseTop = Math.max.apply(null, base.pct.concat([60]));
-        function scaleColor(v) {   // green -> yellow -> red, as the original colour scale
-            var t = Math.max(0, Math.min(1, v / baseTop)), from, to, u;
-            if (t < 0.5) { from = [46, 204, 113]; to = [241, 196, 15]; u = t / 0.5; }
-            else { from = [241, 196, 15]; to = [231, 76, 60]; u = (t - 0.5) / 0.5; }
-            return 'rgb(' + from.map(function (c, i) { return Math.round(c + (to[i] - c) * u); }).join(',') + ')';
+        // Two-panel bar charts (engine v2.2.0 [D11]): calcium carbonate | other salts, each with its own scale, the safe
+        // zone as a green band behind the bars and a dominant bar cut with its real value printed above it.
+        function safeBand(safe) {
+            return {beforeDatasetsDraw: function (chart) {
+                var y = chart.scales['y-axis-0'], a = chart.chartArea, ctx = chart.ctx;
+                var top = y.getPixelForValue(safe), bottom = y.getPixelForValue(0);
+                ctx.save();
+                ctx.fillStyle = 'rgba(46, 204, 113, 0.22)';
+                ctx.fillRect(a.left, top, a.right - a.left, bottom - top);
+                ctx.strokeStyle = '#2ecc71';
+                ctx.lineWidth = 2;
+                ctx.beginPath(); ctx.moveTo(a.left, top); ctx.lineTo(a.right, top); ctx.stroke();
+                ctx.restore();
+            }};
         }
-        new Chart(document.getElementById('baselineChart').getContext('2d'), {
-            type: 'bar',
-            data: {
-                labels: base.keys,
-                datasets: [
-                    {type: 'line', label: base.safe_label, data: base.safe_pct, showLine: false, fill: false,
-                     pointStyle: 'line', pointRadius: 22, pointHoverRadius: 22, pointBorderWidth: 3,
-                     borderColor: '#2ecc71', backgroundColor: '#2ecc71'},
-                    {label: 'Scaling Potential (%)', data: base.pct, backgroundColor: base.pct.map(scaleColor)}
-                ]
-            },
-            options: {
-                scales: {yAxes: [{ticks: {beginAtZero: true}, scaleLabel: {display: true, labelString: 'Scaling Potential (%)'}}]}
-            },
-            plugins: [{
-                afterDatasetsDraw: function (chart) {   // values above the bars, as in the original
-                    var ctx = chart.ctx, meta = chart.getDatasetMeta(1);
-                    ctx.save();
-                    ctx.font = '10px sans-serif';
-                    ctx.fillStyle = '#333';
-                    ctx.textAlign = 'center';
-                    meta.data.forEach(function (bar, j) {
-                        ctx.fillText(base.pct[j].toFixed(1) + '%', bar._model.x, bar._model.y - 4);
-                    });
-                    ctx.restore();
-                }
-            }]
-        });
+        var barValues = {afterDatasetsDraw: function (chart) {   // values above the bars; cut bars get a break mark
+            var ctx = chart.ctx, a = chart.chartArea, max = chart.options.scales.yAxes[0].ticks.max;
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#333';
+            chart.data.datasets.forEach(function (ds, i) {
+                if (!ds.real) return;
+                chart.getDatasetMeta(i).data.forEach(function (bar, j) {
+                    var v = ds.real[j], x = bar._model.x;
+                    if (v > max * 0.97) {
+                        var w = bar._model.width / 2, yb = a.top + (a.bottom - a.top) * 0.12;
+                        ctx.strokeStyle = '#fff'; ctx.lineWidth = 3;
+                        ctx.beginPath(); ctx.moveTo(x - w, yb + 3); ctx.lineTo(x + w, yb - 3); ctx.stroke();
+                        ctx.font = 'bold 11px sans-serif';
+                        ctx.fillText(ds.fmt(v), x, a.top - 5);
+                    } else {
+                        ctx.font = '10px sans-serif';
+                        ctx.fillText(ds.fmt(v), x, bar._model.y - 4);
+                    }
+                });
+            });
+            ctx.restore();
+        }};
+        function pctText(v) { return (v >= 1 || v === 0 ? v.toFixed(0) : v.toFixed(1)) + '%'; }
+        function drawPanels(containerId, panels, spec) {
+            var box = document.getElementById(containerId);
+            panels.forEach(function (p, n) {
+                var cell = document.createElement('div');
+                cell.style.flex = String(Math.max(p.keys.length, 2));
+                cell.style.minWidth = '0';
+                var canvas = document.createElement('canvas');
+                canvas.height = 230;
+                cell.appendChild(canvas);
+                box.appendChild(cell);
+                new Chart(canvas.getContext('2d'), {
+                    type: 'bar',
+                    data: {labels: p.keys, datasets: spec.map(function (s) {
+                        return {label: s.label, real: p.series[s.name], fmt: pctText,
+                                data: p.series[s.name].map(function (v) { return Math.min(v, p.ymax * 0.97); }),
+                                backgroundColor: s.color === 'risk' ? p.colours : s.color};
+                    })},
+                    options: {
+                        maintainAspectRatio: false,
+                        title: {display: true, text: p.title},
+                        legend: {display: false},
+                        tooltips: {callbacks: {label: function (item, data) {
+                            var ds = data.datasets[item.datasetIndex];
+                            return ds.label + ': ' + pctText(ds.real[item.index]);
+                        }}},
+                        layout: {padding: {top: 18}},
+                        scales: {yAxes: [{ticks: {min: 0, max: p.ymax, maxTicksLimit: 7, callback: function (v) { return Math.round(v); }},
+                                          scaleLabel: {display: n === 0, labelString: 'Scaling Potential (%)'}}]}
+                    },
+                    plugins: [safeBand(p.safe), barValues]
+                });
+            });
+        }
+
+        drawPanels('baselinePanels', base.panels, [{name: 'pct', label: 'Scaling Potential (%)', color: 'risk'}]);
 
         var gridUrl = '{% url "projectionEfficiencyGrid" %}';
 

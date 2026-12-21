@@ -119,8 +119,9 @@ def index_rows(proj):
     def stream_values(fn):
         return [fn(proj[idx_key], proj[ions_key]) for _n, ions_key, idx_key in STREAMS]
     return [
-        {"label": "LSI", "values": stream_values(lambda i, _ions: i["LSI"])},
-        {"label": "S&DSI (approx.)", "values": stream_values(lambda i, _ions: i["SDSI"])},
+        # negative LSI / S&DSI shown as 0 = no scaling tendency (engine v2.2.0 [D10])
+        {"label": "LSI", "values": stream_values(lambda i, _ions: engine.display_index(i["LSI"]))},
+        {"label": "S&DSI (approx.)", "values": stream_values(lambda i, _ions: engine.display_index(i["SDSI"]))},
         {"label": "Ionic strength (M)", "values": stream_values(lambda i, _ions: i["Ionic_Strength"])},
         {"label": "TDS excl. CO2 (mg/L)", "values": stream_values(lambda _i, ions: engine.calc_tds(ions))},
     ]
@@ -142,7 +143,8 @@ def iap_rows(proj):
 
 
 def limit_rows(proj, product_name):
-    return [{"parameter": p if p in ("LSI", "SDSI") else f"{p} (ratio)", "value": v, "limit": l, "ok": ok}
+    return [{"parameter": p if p in ("LSI", "SDSI") else f"{p} (ratio)",
+             "value": engine.display_index(v) if p in ("LSI", "SDSI") else v, "limit": l, "ok": ok}
             for p, v, l, ok in engine.check_product_limits(product_name, proj["idx_conc"], proj["gov_key"])]
 
 

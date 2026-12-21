@@ -1147,7 +1147,6 @@ MASS_CAPTION = ("This graph evaluates the stoichiometry of the limiting reactant
                 "physical worst-case mass (kg/day) that could deposit in the membrane array. Values mapped to 0.0 "
                 "indicate the antiscalant extended the induction time beyond the operational residence time of the vessel.")
 SALT_SAFE_PCT = round((10 ** SALT_SAFE_SI - 1.0) * 100.0, 1)   # 5 %: saturation ratio 1.05
-SAFE_ZONE_LABEL = f"Safe Zone (LSI / S&DSI {LSI_SAFE_LIMIT * 100:g} %, salts {SALT_SAFE_PCT:g} %)"
 
 
 def _curve_value(key, v):
@@ -1199,12 +1198,68 @@ def effective_index(proj, product, recipe, key, dose):
     return max(0.0, v - held)
 
 
+PANEL_TITLES = {"index": "Calcium carbonate (LSI / S&DSI x 100)", "salts": "Other salts (% above saturation)"}
+SAFE_LEGEND = (f"Safe zone (LSI / S&DSI {LSI_SAFE_LIMIT:g} or below; salts {SALT_SAFE_PCT:g} % or less above saturation)")
+
+
+def safe_legend(panels):
+    """Safe-zone legend text for the panels actually drawn."""
+    parts = {"index": f"LSI / S&DSI {LSI_SAFE_LIMIT:g} or below", "salts": f"salts {SALT_SAFE_PCT:g} % or less above saturation"}
+    return "Safe zone (" + "; ".join(parts[p["group"]] for p in panels) + ")"
+
+
+def risk_colour(v, safe, top):
+    """Bar colour by risk  [D11]: green inside the safe zone, then yellow -> red the further above it."""
+    if v <= safe:
+        return "#2ecc71"
+    t = min(1.0, (v - safe) / max(top - safe, 1e-9))
+    a, b = (241, 196, 15), (231, 76, 60)
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def axis_top(values, floor):
+    """Top of a bar-chart axis  [D11]. When one bar is more than 3x the next, the axis is capped so the other bars
+    and the safe zone stay readable; that bar is drawn cut, with its real value printed above it."""
+    v = sorted((x for x in values if x is not None), reverse=True)
+    second = max(v[1] if len(v) > 1 else 0.0, floor)
+    if v and v[0] > 3.0 * second:
+        return _nice_ceil(second * 1.6)
+    return _nice_ceil(max(v[0] if v else 0.0, floor) * 1.18)
+
+
+def _nice_ceil(x):
+    """Round an axis top up to a tidy value (1, 1.2, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8 x 10^n)."""
+    if x <= 0:
+        return 1.0
+    e = 10 ** math.floor(math.log10(x))
+    return round(next(m * e for m in (1, 1.2, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8, 10) if m * e >= x - 1e-12), 6)
+
+
+def split_panels(keys, series):
+    """Two panels with their own scale  [D11]: calcium carbonate (LSI / S&DSI x 100, safe zone 50 %) and the other
+    salts (% above saturation, safe zone 5 %). series: {name: values aligned with keys}."""
+    panels = []
+    for group, safe, floor in (("index", LSI_SAFE_LIMIT * 100.0, 60.0), ("salts", SALT_SAFE_PCT, 20.0)):
+        ks = [k for k in keys if (k in ("LSI", "SDSI")) == (group == "index")]
+        if not ks:
+            continue
+        vals = {name: [v[keys.index(k)] for k in ks] for name, v in series.items()}
+        top = axis_top([x for vs in vals.values() for x in vs] + [safe], floor)
+        panels.append({"group": group, "title": PANEL_TITLES[group], "keys": ks, "series": vals, "safe": safe,
+                       "ymax": top})
+    return panels
+
+
 def baseline_potential(proj):
     """"Baseline Scaling Potential Before Antiscalant Addition (%)" - treated concentrate, before antiscalant."""
     ic = proj["idx_conc"]
     keys = [k for k in COMPARISON_KEYS if _index_si(ic, k) is not None]
-    return {"keys": keys, "pct": [round(scaling_pct(k, _index_si(ic, k)), 2) for k in keys],
-            "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL}
+    pct = [round(scaling_pct(k, _index_si(ic, k)), 2) for k in keys]
+    panels = split_panels(keys, {"pct": pct})
+    for p in panels:   # risk colours computed once, used by the report, the app and Flux
+        p["colours"] = [risk_colour(v, p["safe"], p["ymax"]) for v in p["series"]["pct"]]
+    return {"keys": keys, "pct": pct, "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": safe_legend(panels),
+            "panels": panels}
 
 
 def treatment_comparison(proj, product, recipe, dose):
@@ -1237,18 +1292,23 @@ def treatment_comparison(proj, product, recipe, dose):
         a = after.get(key) if key in after else effective_index(proj, product, recipe, key, dose)
         m_after.append(m_treated[s] * max(0.0, (a or 0.0) - safe) / t_si)   # uncontrolled share above the accepted level
     curve_keys = [k for k in keys if _index_si(ic, k) is not None]
+    before_pct = [round(scaling_pct(k, before[k]), 2) for k in keys]
+    after_pct = [round(scaling_pct(k, after[k]), 2) for k in keys]
+    panels = split_panels(keys, {"before": before_pct, "after": after_pct})
     return {
         "product": product, "dose": dose, "keys": keys,
         "before_label": "Before Treatment", "after_label": after_label,
-        "before_pct": [round(scaling_pct(k, before[k]), 2) for k in keys],
-        "after_pct": [round(scaling_pct(k, after[k]), 2) for k in keys],
-        "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL,
+        "before_pct": before_pct, "after_pct": after_pct,
+        "panels": panels,                                                              # [D11]
+        "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": safe_legend(panels),
         "table": [{"parameter": k, "before": shown(k, before[k]), "after": shown(k, after[k])} for k in keys],
         "mass_salts": MASS_SALTS,
         "mass_before": [round(m_before[s], 4) for s in MASS_SALTS],
         "mass_after": [round(v, 4) for v in m_after],
         "danger_kg_day": round(1.0 * proj["conc_flow_m3h"] * 24.0 / 1000.0, 4),   # 1 mg/L in the concentrate
         "mass_caption": MASS_CAPTION,
+        "mass_ymax": axis_top([m_before[s] for s in MASS_SALTS] + m_after,
+                              3.0 * proj["conc_flow_m3h"] * 24.0 / 1000.0),          # [D11]
         "curve_doses": CURVE_DOSES,
         "curve": [{"label": k, "values": [_round_or_none(_curve_value(k, effective_index(proj, product, recipe, k, d)), 3)
                                           for d in CURVE_DOSES]} for k in curve_keys],
@@ -1300,100 +1360,120 @@ def _recipe_for(product, recipe=None):
     return recipe if recipe else FORMULATIONS.get(product)
 
 
+_BEFORE, _AFTER, _SAFE = "#e74c3c", "#3498db", "#2ecc71"
+
+
+def _style(ax):
+    ax.grid(axis="y", color="#e6e6e6")
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+
+def _draw_bars(ax, keys, series, top, fmt):
+    """Grouped bars; a bar above the axis top is cut (white break mark) with its real value above it  [D11].
+    series: list of (values, colour or list of colours)."""
+    n = len(series)
+    w = 0.8 / n
+    for j, (vals, col) in enumerate(series):
+        for i, v in enumerate(vals):
+            x = i - 0.4 + w * (j + 0.5)
+            shown = min(v, top * 0.97)
+            ax.bar(x, shown, w * 0.92, color=col[i] if isinstance(col, list) else col, zorder=2)
+            if v > top * 0.97:
+                ax.plot([x - w * 0.46, x + w * 0.46], [top * 0.86, top * 0.89], color="white", lw=3, zorder=3)
+                ax.text(x, top * 0.99, fmt(v), ha="center", va="bottom", fontsize=8, color="#333", fontweight="bold",
+                        zorder=4, clip_on=False)
+            else:
+                ax.text(x, shown + top * 0.012, fmt(v), ha="center", fontsize=7.5, color="#333", zorder=4)
+    ax.set_ylim(0, top)
+    ax.set_xticks(range(len(keys)))
+    ax.set_xticklabels(keys)
+    _style(ax)
+
+
+def _pct(v):
+    return f"{v:.0f}%" if (v >= 1 or v == 0) else f"{v:.1f}%"
+
+
 def _chart_png(kind, proj, comparison=None):
     """Report charts in memory with matplotlib, original titles and colours  [B6][D2]. Returns PNG bytes or None.
-    kind: "baseline" (proj only) or "before_after", "mass", "curve" (need treatment_comparison())."""
+    kind: "baseline" (proj only) or "before_after", "mass", "curve" (need treatment_comparison()).
+    Bar charts: calcium carbonate and the other salts in two panels with their own scale, the safe zone as a green
+    band behind the bars, and a dominant bar cut with its value printed  [D11]."""
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        from matplotlib.colors import LinearSegmentedColormap
         from matplotlib.lines import Line2D
         from matplotlib.patches import Patch
     except Exception:
         return None
     if kind != "baseline" and not comparison:
         return None
-    fig, ax = plt.subplots(figsize=(7.5, 3.6 if kind != "curve" else 4.2), dpi=150)
-    safe = Line2D([0], [0], color="#2ecc71", lw=2, ls="--")
-
-    def safe_marks(keys, safe_pct):
-        for i, y in enumerate(safe_pct):
-            ax.hlines(y, i - 0.45, i + 0.45, colors="#2ecc71", linestyles="--", lw=2, zorder=3)
-
-    try:
+    if kind in ("baseline", "before_after"):
+        data = baseline_potential(proj) if kind == "baseline" else comparison
+        panels = data["panels"]
+        fig, axes = plt.subplots(1, len(panels), figsize=(7.5, 3.6), dpi=150, squeeze=False,
+                                 gridspec_kw={"width_ratios": [max(len(p["keys"]), 2) for p in panels]})
+        for ax, p in zip(axes[0], panels):
+            ax.axhspan(0, p["safe"], color=_SAFE, alpha=0.22, zorder=0)
+            ax.axhline(p["safe"], color=_SAFE, lw=1.6, zorder=1)
+            if kind == "baseline":
+                series = [(p["series"]["pct"], p["colours"])]
+            else:
+                series = [(p["series"]["before"], _BEFORE), (p["series"]["after"], _AFTER)]
+            _draw_bars(ax, p["keys"], series, p["ymax"], _pct)
+            ax.set_title(p["title"], fontsize=8.5, pad=12)
+        axes[0][0].set_ylabel("Scaling Potential (%)")
+        safe_patch = Patch(facecolor=_SAFE, alpha=0.35, edgecolor=_SAFE)
         if kind == "baseline":
-            data = baseline_potential(proj)
-            keys, vals = data["keys"], data["pct"]
-            top = max(vals + [60.0])
-            cmap = LinearSegmentedColormap.from_list("gyr", ["#2ecc71", "#f1c40f", "#e74c3c"])
-            ax.bar(keys, vals, color=[cmap(v / top) for v in vals], alpha=0.9)
-            for i, v in enumerate(vals):
-                ax.text(i, v + top * 0.015, f"{v:.1f}%", ha="center", fontsize=7.5, color="#333")
-            safe_marks(keys, data["safe_pct"])
-            ax.legend(handles=[safe], labels=[data["safe_label"]], fontsize=7.5, frameon=False, loc="upper right")
-            ax.set_title("Baseline Scaling Potential Before Antiscalant Addition (%)", fontsize=11)
-            ax.set_ylabel("Scaling Potential (%)")
-        elif kind == "before_after":
-            c = comparison
-            keys, x = c["keys"], range(len(c["keys"]))
-            top = max(c["before_pct"] + c["after_pct"] + [60.0])
-            ax.bar([i - 0.2 for i in x], c["before_pct"], 0.4, color="#e74c3c")
-            ax.bar([i + 0.2 for i in x], c["after_pct"], 0.4, color="#3498db")
-            for i in x:
-                ax.text(i - 0.2, c["before_pct"][i] + top * 0.015, f"{c['before_pct'][i]:.0f}%", ha="center", fontsize=7)
-                ax.text(i + 0.2, c["after_pct"][i] + top * 0.015, f"{c['after_pct'][i]:.0f}%", ha="center", fontsize=7)
-            ax.set_xticks(list(x))
-            ax.set_xticklabels(keys)
-            safe_marks(keys, c["safe_pct"])
-            ax.legend(handles=[Patch(color="#e74c3c"), Patch(color="#3498db"), safe],
-                      labels=[c["before_label"], c["after_label"], c["safe_label"]], fontsize=7, frameon=False,
-                      loc="upper right")
-            ax.set_title("Scaling Intensity Before vs After Treatment (%)", fontsize=11)
-            ax.set_ylabel("Scaling Potential (%)")
-        elif kind == "mass":
-            c = comparison
-            salts, x = c["mass_salts"], range(len(c["mass_salts"]))
-            ax.bar([i - 0.2 for i in x], c["mass_before"], 0.4, color="#e67e22")
-            ax.bar([i + 0.2 for i in x], c["mass_after"], 0.4, color="#27ae60")
-            top = max(c["mass_before"] + c["mass_after"] + [c["danger_kg_day"], 1e-6])
-            for i in x:
-                for dx, v in ((-0.2, c["mass_before"][i]), (0.2, c["mass_after"][i])):
-                    ax.text(i + dx, v + top * 0.015, f"{v:.2f}" if v < 10 else f"{v:.1f}", ha="center", fontsize=7)
-            ax.set_xticks(list(x))
-            ax.set_xticklabels(salts)
-            ax.axhline(c["danger_kg_day"], color="red", ls="--", lw=1.3)
-            ax.legend(handles=[Patch(color="#e67e22"), Patch(color="#27ae60"), Line2D([0], [0], color="red", ls="--")],
-                      labels=[c["before_label"], c["after_label"], "Dangerous Mass Threshold"], fontsize=7,
-                      frameon=False, loc="upper right")
-            ax.set_title("Worst-Case Precipitate Mass at Risk (kg/day)", fontsize=11)
-            ax.set_ylabel("Mass (kg/day)")
-        else:  # curve
-            c = comparison
-            colors = {"LSI": "#e74c3c", "SDSI": "#3498db", "CaSO4": "#f1c40f", "BaSO4": "#9b59b6",
-                      "SrSO4": "#1abc9c", "CaF2": "#e67e22", "Si(OH)4": "#34495e"}
-            for s in c["curve"]:
-                ax.plot(c["curve_doses"], [v if v is not None else float("nan") for v in s["values"]],
-                        color=colors.get(s["label"], "#555"), lw=1.8, marker="o", ms=2.5, label=s["label"])
-            handles, labels = ax.get_legend_handles_labels()
-            if c["lsi_safe"] is not None:
-                ax.axhline(c["lsi_safe"], color="green", ls="--", lw=1.3)
-                handles.append(Line2D([0], [0], color="green", ls="--"))
-                labels.append(f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})")
-            ax.axhline(c["salt_safe"], color="green", ls=":", lw=1.3)
-            ax.axvline(c["dose"], color="red", ls="--", lw=1.3)
-            handles += [Line2D([0], [0], color="green", ls=":"), Line2D([0], [0], color="red", ls="--")]
-            labels += [f"Safe Zone - salts ({c['salt_safe']:.2f})", f"Selected Dose ({c['dose']:g} ppm)"]
-            ax.legend(handles, labels, title="Mineral Species", fontsize=7, title_fontsize=7.5, frameon=False,
-                      loc="upper left", bbox_to_anchor=(1.01, 1.0))
-            ax.set_title(f"Scaling Suppression Projection: {c['product']}", fontsize=11)
-            ax.set_xlabel("Product Dose (ppm)")
-            ax.set_ylabel("Effective Saturation Index (SI)")
-        ax.grid(axis="y", color="#e0e0e0")
-        ax.set_axisbelow(True)
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
+            fig.suptitle("Baseline Scaling Potential Before Antiscalant Addition (%)", fontsize=10.5)
+            fig.legend(handles=[safe_patch], labels=[data["safe_label"]], loc="lower center", fontsize=7, frameon=False)
+        else:
+            fig.suptitle("Scaling Intensity Before vs After Treatment (%)", fontsize=10.5)
+            fig.legend(handles=[Patch(color=_BEFORE), Patch(color=_AFTER), safe_patch],
+                       labels=[data["before_label"], data["after_label"], data["safe_label"]], loc="lower center",
+                       ncol=2, fontsize=7, frameon=False)
+        fig.tight_layout(rect=(0, 0.13 if kind == "before_after" else 0.07, 1, 0.94))
+    elif kind == "mass":
+        c = comparison
+        fig, ax = plt.subplots(figsize=(7.5, 3.4), dpi=150)
+        _draw_bars(ax, c["mass_salts"], [(c["mass_before"], "#e67e22"), (c["mass_after"], "#27ae60")], c["mass_ymax"],
+                   lambda v: f"{v:.2f}" if v < 10 else f"{v:.1f}")
+        ax.axhline(c["danger_kg_day"], color="red", ls="--", lw=1.4, zorder=3)
+        ax.legend(handles=[Patch(color="#e67e22"), Patch(color="#27ae60"), Line2D([0], [0], color="red", ls="--")],
+                  labels=[c["before_label"], c["after_label"],
+                          f"Dangerous Mass Threshold ({c['danger_kg_day']:.3f} kg/day = 1 mg/L)"],
+                  fontsize=7, frameon=False, loc="upper right")
+        ax.set_title("Worst-Case Precipitate Mass at Risk (kg/day)", fontsize=10.5, pad=14)
+        ax.set_ylabel("Mass (kg/day)")
         fig.tight_layout()
+    else:  # curve
+        c = comparison
+        fig, ax = plt.subplots(figsize=(7.5, 4.2), dpi=150)
+        colors = {"LSI": "#e74c3c", "SDSI": "#3498db", "CaSO4": "#f1c40f", "BaSO4": "#9b59b6",
+                  "SrSO4": "#1abc9c", "CaF2": "#e67e22", "Si(OH)4": "#34495e"}
+        for s in c["curve"]:
+            ax.plot(c["curve_doses"], [v if v is not None else float("nan") for v in s["values"]],
+                    color=colors.get(s["label"], "#555"), lw=1.8, marker="o", ms=2.5, label=s["label"])
+        handles, labels = ax.get_legend_handles_labels()
+        if c["lsi_safe"] is not None:
+            ax.axhline(c["lsi_safe"], color="green", ls="--", lw=1.3)
+            handles.append(Line2D([0], [0], color="green", ls="--"))
+            labels.append(f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})")
+        ax.axhline(c["salt_safe"], color="green", ls=":", lw=1.3)
+        ax.axvline(c["dose"], color="red", ls="--", lw=1.3)
+        handles += [Line2D([0], [0], color="green", ls=":"), Line2D([0], [0], color="red", ls="--")]
+        labels += [f"Safe Zone - salts ({c['salt_safe']:.2f})", f"Selected Dose ({c['dose']:g} ppm)"]
+        ax.legend(handles, labels, title="Mineral Species", fontsize=7, title_fontsize=7.5, frameon=False,
+                  loc="upper left", bbox_to_anchor=(1.01, 1.0))
+        ax.set_title(f"Scaling Suppression Projection: {c['product']}", fontsize=11)
+        ax.set_xlabel("Product Dose (ppm)")
+        ax.set_ylabel("Effective Saturation Index (SI)")
+        _style(ax)
+        fig.tight_layout()
+    try:
         buf = BytesIO()
         fig.savefig(buf, format="png", facecolor="white")
         return buf.getvalue()
@@ -1538,51 +1618,71 @@ def _fmt(v, nd=3):
     return "n/a" if v is None else f"{v:.{nd}f}"
 
 
-def _fig_safe_marks(fig, keys, safe_pct, label):
-    """Safe-zone dashes per bar: LSI / S&DSI at 50 %, salts at 0 %  [D2]."""
-    fig.add_scatter(x=keys, y=safe_pct, mode="markers", name=label, hoverinfo="skip",
-                    marker=dict(symbol="line-ew", size=46, line=dict(width=3, color="#2ecc71")))
-
-
-def _fig_layout(fig, title, ytitle, **kw):
-    fig.update_layout(title=title, plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-                      font=dict(family="Arial, sans-serif", size=14, color="#333"), margin=dict(l=40, r=40, t=60, b=40),
-                      title_font=dict(size=20, color="#111"), yaxis_title=ytitle, xaxis_title="", **kw)
-    fig.update_yaxes(showgrid=True, gridcolor="#e0e0e0", zeroline=True, zerolinecolor="#999")
+def _fig_panels(title, panels, series_spec, legend_safe):
+    """Two-panel bar chart (calcium carbonate | other salts) with a shaded safe zone and cut bars  [D11].
+    series_spec: list of (series name in panel, legend label, colour or "risk" for the panel's risk colours)."""
+    from plotly.subplots import make_subplots
+    fig = make_subplots(rows=1, cols=len(panels), subplot_titles=[p["title"] for p in panels],
+                        column_widths=[max(len(p["keys"]), 2) for p in panels], horizontal_spacing=0.08)
+    for col, p in enumerate(panels, start=1):
+        top = p["ymax"]
+        fig.add_hrect(y0=0, y1=p["safe"], fillcolor="#2ecc71", opacity=0.22, line_width=0, row=1, col=col)
+        fig.add_hline(y=p["safe"], line_color="#2ecc71", line_width=2, row=1, col=col)
+        for name, label, colour in series_spec:
+            vals = p["series"][name]
+            colours = p["colours"] if colour == "risk" else colour
+            fig.add_bar(x=p["keys"], y=[min(v, top * 0.97) for v in vals], name=label, marker_color=colours,
+                        text=["" if v > top * 0.97 else f"{v:.0f}%" for v in vals], textposition="outside",
+                        legendgroup=name, showlegend=(col == 1), row=1, col=col, cliponaxis=False)
+        fig.update_yaxes(range=[0, top], row=1, col=col)
+    # cut bars: real value printed above the axis
+    for col, p in enumerate(panels, start=1):
+        n = len(series_spec)
+        for j, (name, _label, _c) in enumerate(series_spec):
+            for i, v in enumerate(p["series"][name]):
+                if v > p["ymax"] * 0.97:
+                    fig.add_annotation(x=i - 0.4 + 0.8 / n * (j + 0.5), y=p["ymax"], text=f"<b>{v:.0f}%</b> (cut)",
+                                       showarrow=False, yanchor="bottom", xref=f"x{col if col > 1 else ''}",
+                                       yref=f"y{col if col > 1 else ''}")
+    fig.add_scatter(x=[None], y=[None], mode="markers", name=legend_safe,
+                    marker=dict(symbol="square", size=14, color="rgba(46,204,113,0.35)"), row=1, col=1)
+    fig.update_layout(title=title, barmode="group", plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                      font=dict(family="Arial, sans-serif", size=13, color="#333"), title_font=dict(size=20, color="#111"),
+                      legend=dict(orientation="h", y=-0.15), margin=dict(l=40, r=20, t=80, b=40))
+    fig.update_yaxes(showgrid=True, gridcolor="#e0e0e0", title_text="Scaling Potential (%)", row=1, col=1)
     return fig
 
 
 def _fig_baseline(proj):
-    import plotly.graph_objects as go
     d = baseline_potential(proj)
-    top = max(d["pct"] + [60.0])
-    fig = go.Figure(go.Bar(x=d["keys"], y=d["pct"], text=[f"{v:.1f}%" for v in d["pct"]], textposition="outside",
-                           marker=dict(color=d["pct"], cmin=0, cmax=top, colorscale=["#2ecc71", "#f1c40f", "#e74c3c"]),
-                           opacity=0.9, name="Scaling Potential (%)", showlegend=False))
-    _fig_safe_marks(fig, d["keys"], d["safe_pct"], d["safe_label"])
-    return _fig_layout(fig, "Baseline Scaling Potential Before Antiscalant Addition (%)", "Scaling Potential (%)")
+    return _fig_panels("Baseline Scaling Potential Before Antiscalant Addition (%)", d["panels"],
+                       [("pct", "Scaling Potential (%)", "risk")], d["safe_label"])
 
 
 def _fig_before_after(c):
-    import plotly.graph_objects as go
-    fig = go.Figure([go.Bar(x=c["keys"], y=c["before_pct"], name=c["before_label"], marker_color="#e74c3c",
-                            text=[f"{v:.0f}%" for v in c["before_pct"]], textposition="outside"),
-                     go.Bar(x=c["keys"], y=c["after_pct"], name=c["after_label"], marker_color="#3498db",
-                            text=[f"{v:.0f}%" for v in c["after_pct"]], textposition="outside")])
-    _fig_safe_marks(fig, c["keys"], c["safe_pct"], c["safe_label"])
-    return _fig_layout(fig, "Scaling Intensity Before vs After Treatment (%)", "Scaling Potential (%)",
-                       barmode="group", legend_title_text="Treatment State")
+    return _fig_panels("Scaling Intensity Before vs After Treatment (%)", c["panels"],
+                       [("before", c["before_label"], "#e74c3c"), ("after", c["after_label"], "#3498db")],
+                       c["safe_label"])
 
 
 def _fig_mass(c):
     import plotly.graph_objects as go
-    fig = go.Figure([go.Bar(x=c["mass_salts"], y=c["mass_before"], name=c["before_label"], marker_color="#e67e22",
-                            text=[f"{v:.2f}" for v in c["mass_before"]], textposition="outside"),
-                     go.Bar(x=c["mass_salts"], y=c["mass_after"], name=c["after_label"], marker_color="#27ae60",
-                            text=[f"{v:.2f}" for v in c["mass_after"]], textposition="outside")])
-    fig.add_hline(y=c["danger_kg_day"], line_dash="dash", line_color="red", annotation_text="Dangerous Mass Threshold",
-                  annotation_position="top left")
-    return _fig_layout(fig, "Worst-Case Precipitate Mass at Risk (kg/day)", "Mass (kg/day)", barmode="group")
+    top = c["mass_ymax"]
+    fig = go.Figure()
+    for vals, label, colour, off in ((c["mass_before"], c["before_label"], "#e67e22", -0.2),
+                                     (c["mass_after"], c["after_label"], "#27ae60", 0.2)):
+        fig.add_bar(x=c["mass_salts"], y=[min(v, top * 0.97) for v in vals], name=label, marker_color=colour,
+                    text=["" if v > top * 0.97 else f"{v:.2f}" for v in vals], textposition="outside", cliponaxis=False)
+        for i, v in enumerate(vals):
+            if v > top * 0.97:
+                fig.add_annotation(x=i + off, y=top, text=f"<b>{v:.1f}</b> (cut)", showarrow=False, yanchor="bottom")
+    fig.add_hline(y=c["danger_kg_day"], line_dash="dash", line_color="red",
+                  annotation_text=f"Dangerous Mass Threshold ({c['danger_kg_day']:.3f} kg/day)", annotation_position="top left")
+    fig.update_yaxes(range=[0, top], showgrid=True, gridcolor="#e0e0e0")
+    fig.update_layout(title="Worst-Case Precipitate Mass at Risk (kg/day)", barmode="group", yaxis_title="Mass (kg/day)",
+                      plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)", title_font=dict(size=20, color="#111"),
+                      font=dict(family="Arial, sans-serif", size=13, color="#333"), margin=dict(l=40, r=20, t=80, b=40))
+    return fig
 
 
 def _fig_curve(c):

@@ -112,7 +112,9 @@
                             {{ lsi_safe_limit|floatformat:"-1" }} or below.</p>
 
                         <h6 class="mt-4"><i class="fas fa-chart-bar mr-1"></i> Scaling Potential Comparative Analysis</h6>
-                        <canvas id="beforeAfterChart" height="95"></canvas>
+                        <p class="text-center font-weight-bold mb-1">Scaling Intensity Before vs After Treatment (%)</p>
+                        <div id="beforeAfterPanels" class="d-flex" style="height: 260px;"></div>
+                        <div class="small mb-3"><span class="mr-3"><span style="display:inline-block;width:12px;height:12px;background:#e74c3c;vertical-align:middle" class="mr-1"></span>{{ comparison.before_label }}</span><span class="mr-3"><span style="display:inline-block;width:12px;height:12px;background:#3498db;vertical-align:middle" class="mr-1"></span>{{ comparison.after_label }}</span><span class="mr-3"><span style="display:inline-block;width:12px;height:12px;background:rgba(46,204,113,0.45);vertical-align:middle" class="mr-1"></span>{{ comparison.safe_label }}</span></div>
 
                         <h6 class="mt-4"><i class="fas fa-weight-hanging mr-1"></i> Daily Precipitate Mass at Risk (kg/day)</h6>
                         <div class="alert alert-info small">{{ comparison.mass_caption }}</div>
@@ -126,7 +128,9 @@
                                 </tbody>
                             </table>
                         </div>
-                        <canvas id="massChart" height="90"></canvas>
+                        <div style="height: 300px;"><canvas id="massChart"></canvas></div>
+                        <p class="small mb-3"><span style="display:inline-block;width:22px;border-top:2px dashed red;vertical-align:middle" class="mr-1"></span>
+                            Dangerous Mass Threshold: {{ comparison.danger_kg_day|floatformat:3 }} kg/day (1 mg/L in the concentrate).</p>
 
                         <h6 class="mt-4"><i class="fas fa-chart-line mr-1"></i> Extended Performance Curve Matrix:
                             {{ meta.product }}</h6>
@@ -237,61 +241,104 @@
             };
         }
 
-        // Values printed above the bars, as in the original charts
-        var valueLabels = {
-            afterDatasetsDraw: function (chart) {
-                var ctx = chart.ctx;
+        // Two-panel bar charts (engine v2.2.0 [D11]): calcium carbonate | other salts, each with its own scale, the safe
+        // zone as a green band behind the bars and a dominant bar cut with its real value printed above it.
+        function safeBand(safe) {
+            return {beforeDatasetsDraw: function (chart) {
+                var y = chart.scales['y-axis-0'], a = chart.chartArea, ctx = chart.ctx;
+                var top = y.getPixelForValue(safe), bottom = y.getPixelForValue(0);
                 ctx.save();
-                ctx.font = '10px sans-serif';
-                ctx.fillStyle = '#333';
-                ctx.textAlign = 'center';
-                chart.data.datasets.forEach(function (ds, i) {
-                    if (!ds.valueText) return;
-                    chart.getDatasetMeta(i).data.forEach(function (bar, j) {
-                        if (ds.data[j] === null) return;
-                        ctx.fillText(ds.valueText(ds.data[j]), bar._model.x, bar._model.y - 4);
-                    });
-                });
+                ctx.fillStyle = 'rgba(46, 204, 113, 0.22)';
+                ctx.fillRect(a.left, top, a.right - a.left, bottom - top);
+                ctx.strokeStyle = '#2ecc71';
+                ctx.lineWidth = 2;
+                ctx.beginPath(); ctx.moveTo(a.left, top); ctx.lineTo(a.right, top); ctx.stroke();
                 ctx.restore();
-            }
-        };
-
-        // Safe zone: a green dash on each bar group (LSI / S&DSI 50 %, salts 5 %)
-        function safeZoneDataset(values, label) {
-            return {type: 'line', label: label, data: values, showLine: false, fill: false, pointStyle: 'line',
-                    pointRadius: 22, pointHoverRadius: 22, pointBorderWidth: 3, borderColor: '#2ecc71',
-                    backgroundColor: '#2ecc71'};
+            }};
         }
-        function pct(v) { return v.toFixed(0) + '%'; }
+        var barValues = {afterDatasetsDraw: function (chart) {   // values above the bars; cut bars get a break mark
+            var ctx = chart.ctx, a = chart.chartArea, max = chart.options.scales.yAxes[0].ticks.max;
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#333';
+            chart.data.datasets.forEach(function (ds, i) {
+                if (!ds.real) return;
+                chart.getDatasetMeta(i).data.forEach(function (bar, j) {
+                    var v = ds.real[j], x = bar._model.x;
+                    if (v > max * 0.97) {
+                        var w = bar._model.width / 2, yb = a.top + (a.bottom - a.top) * 0.12;
+                        ctx.strokeStyle = '#fff'; ctx.lineWidth = 3;
+                        ctx.beginPath(); ctx.moveTo(x - w, yb + 3); ctx.lineTo(x + w, yb - 3); ctx.stroke();
+                        ctx.font = 'bold 11px sans-serif';
+                        ctx.fillText(ds.fmt(v), x, a.top - 5);
+                    } else {
+                        ctx.font = '10px sans-serif';
+                        ctx.fillText(ds.fmt(v), x, bar._model.y - 4);
+                    }
+                });
+            });
+            ctx.restore();
+        }};
+        function pctText(v) { return (v >= 1 || v === 0 ? v.toFixed(0) : v.toFixed(1)) + '%'; }
+        function drawPanels(containerId, panels, spec) {
+            var box = document.getElementById(containerId);
+            panels.forEach(function (p, n) {
+                var cell = document.createElement('div');
+                cell.style.flex = String(Math.max(p.keys.length, 2));
+                cell.style.minWidth = '0';
+                var canvas = document.createElement('canvas');
+                canvas.height = 230;
+                cell.appendChild(canvas);
+                box.appendChild(cell);
+                new Chart(canvas.getContext('2d'), {
+                    type: 'bar',
+                    data: {labels: p.keys, datasets: spec.map(function (s) {
+                        return {label: s.label, real: p.series[s.name], fmt: pctText,
+                                data: p.series[s.name].map(function (v) { return Math.min(v, p.ymax * 0.97); }),
+                                backgroundColor: s.color === 'risk' ? p.colours : s.color};
+                    })},
+                    options: {
+                        maintainAspectRatio: false,
+                        title: {display: true, text: p.title},
+                        legend: {display: false},
+                        tooltips: {callbacks: {label: function (item, data) {
+                            var ds = data.datasets[item.datasetIndex];
+                            return ds.label + ': ' + pctText(ds.real[item.index]);
+                        }}},
+                        layout: {padding: {top: 18}},
+                        scales: {yAxes: [{ticks: {min: 0, max: p.ymax, maxTicksLimit: 7, callback: function (v) { return Math.round(v); }},
+                                          scaleLabel: {display: n === 0, labelString: 'Scaling Potential (%)'}}]}
+                    },
+                    plugins: [safeBand(p.safe), barValues]
+                });
+            });
+        }
 
-        new Chart(document.getElementById('beforeAfterChart').getContext('2d'), {
-            type: 'bar',
-            data: {labels: cmp.keys, datasets: [
-                safeZoneDataset(cmp.safe_pct, cmp.safe_label),
-                {label: cmp.before_label, data: cmp.before_pct, backgroundColor: '#e74c3c', valueText: pct},
-                {label: cmp.after_label, data: cmp.after_pct, backgroundColor: '#3498db', valueText: pct}
-            ]},
-            options: {
-                title: {display: true, text: 'Scaling Intensity Before vs After Treatment (%)', fontSize: 16},
-                scales: {yAxes: [{ticks: {beginAtZero: true}, scaleLabel: {display: true, labelString: 'Scaling Potential (%)'}}]}
-            },
-            plugins: [valueLabels]
-        });
+        drawPanels('beforeAfterPanels', cmp.panels,
+                   [{name: 'before', label: cmp.before_label, color: '#e74c3c'},
+                    {name: 'after', label: cmp.after_label, color: '#3498db'}]);
 
+        function massText(v) { return v < 10 ? v.toFixed(2) : v.toFixed(1); }
         new Chart(document.getElementById('massChart').getContext('2d'), {
             type: 'bar',
             data: {labels: cmp.mass_salts, datasets: [
-                {label: cmp.before_label, data: cmp.mass_before, backgroundColor: '#e67e22',
-                 valueText: function (v) { return v.toFixed(2); }},
-                {label: cmp.after_label, data: cmp.mass_after, backgroundColor: '#27ae60',
-                 valueText: function (v) { return v.toFixed(2); }}
+                {label: cmp.before_label, backgroundColor: '#e67e22', real: cmp.mass_before, fmt: massText,
+                 data: cmp.mass_before.map(function (v) { return Math.min(v, cmp.mass_ymax * 0.97); })},
+                {label: cmp.after_label, backgroundColor: '#27ae60', real: cmp.mass_after, fmt: massText,
+                 data: cmp.mass_after.map(function (v) { return Math.min(v, cmp.mass_ymax * 0.97); })}
             ]},
             options: {
+                maintainAspectRatio: false,
                 title: {display: true, text: 'Worst-Case Precipitate Mass at Risk (kg/day)', fontSize: 16},
-                scales: {yAxes: [{id: 'y-mass', ticks: {beginAtZero: true, suggestedMax: cmp.danger_kg_day * 1.2},
+                layout: {padding: {top: 18}},
+                tooltips: {callbacks: {label: function (item, data) {
+                    var ds = data.datasets[item.datasetIndex];
+                    return ds.label + ': ' + massText(ds.real[item.index]) + ' kg/day';
+                }}},
+                scales: {yAxes: [{ticks: {min: 0, max: cmp.mass_ymax, maxTicksLimit: 7},
                                   scaleLabel: {display: true, labelString: 'Mass (kg/day)'}}]}
             },
-            plugins: [valueLabels, lineAt('y-mass', cmp.danger_kg_day, 'red', [6, 4], 'Dangerous Mass Threshold', false, true)]
+            plugins: [barValues, lineAt('y-axis-0', cmp.danger_kg_day, 'red', [6, 4], null)]
         });
 
         var palette = {LSI: '#e74c3c', SDSI: '#3498db', CaSO4: '#f1c40f', BaSO4: '#9b59b6', SrSO4: '#1abc9c',
@@ -315,10 +362,10 @@
                 }
             },
             plugins: [
-                lineAt('y-si', cmp.lsi_safe, 'green', [6, 4], 'Safe Zone - LSI / S&DSI (' + cmp.lsi_safe + ')'),
                 lineAt('y-si', cmp.salt_safe, 'green', [2, 3], 'Safe Zone - salts (' + cmp.salt_safe.toFixed(2) + ')'),
                 lineAt('x-dose', cmp.dose, 'red', [6, 4], 'Selected Dose (' + cmp.dose + ' ppm)', true)
-            ]
+            ].concat(cmp.lsi_safe === null ? [] :   // no LSI in this water: no LSI safe-zone line
+                     [lineAt('y-si', cmp.lsi_safe, 'green', [6, 4], 'Safe Zone - LSI / S&DSI (' + cmp.lsi_safe + ')')])
         });
     </script>
     {% endif %}
