@@ -1,4 +1,4 @@
-"""Regression tests for projection_engine.py (v2.0.0).
+"""Regression tests for projection_engine.py (v2.0.0 - v2.2.0).
 
 Run from the repository root:  python -m pytest tests/
 Reference values marked PHREEQC were produced with PHREEQC 3 (phreeqc.dat) on the same concentrate
@@ -217,10 +217,120 @@ def test_acid_optimiser_does_not_waste_acid_on_silica():  # [C2]
     assert p["treated_ph"] >= 8.3          # least acid that meets the LSI target, not driven down for silica
 
 
-def test_placeholder_label_switch():  # [C5]
-    assert pe._limit_label() == "Product max (placeholder)"
-    pe.PRODUCT_LIMITS_ARE_PLACEHOLDERS = False
+def test_placeholder_label_switch():  # [C5][D8] limits adopted: no "placeholder" wording by default
+    assert pe.PRODUCT_LIMITS_ARE_PLACEHOLDERS is False
+    assert pe._limit_label() == "Product max"
+    pe.PRODUCT_LIMITS_ARE_PLACEHOLDERS = True
     try:
-        assert pe._limit_label() == "Product max"
+        assert pe._limit_label() == "Product max (placeholder)"
     finally:
-        pe.PRODUCT_LIMITS_ARE_PLACEHOLDERS = True
+        pe.PRODUCT_LIMITS_ARE_PLACEHOLDERS = False
+
+
+# ----------------------------------------------------------------------------- v2.2.0
+HARD = pe.balance_ions({**DEF, 'Ca': 400, 'SO4': 1100})[0]
+
+
+def test_product_sg_estimated_for_every_product():  # [D8]
+    assert set(pe.PRODUCT_SG) == set(pe.FORMULATIONS)
+    assert all(1.0 < sg < 1.5 for sg in pe.PRODUCT_SG.values())
+    assert pe.PRODUCT_SG["Kem Watreat R 3687"] == 1.20
+
+
+@pytest.mark.parametrize("target, phreeqc", [(None, 5.86), (7.0, 5.37), (6.0, 4.62)])
+def test_permeate_ph_is_calculated(target, phreeqc):  # [D6] PHREEQC: charge balance with C(4) = HCO3 + CO2
+    p = pe.run_projection(DEF, 10, 25, 75, 99.0, 7.5, 9.9, auto_acid=False, manual_ph=target or 7.5)
+    assert p["perm_ph"] == pytest.approx(phreeqc, abs=0.03)
+    assert p["idx_perm"]["_pH"] == p["perm_ph"]          # the typed value (9.9) is ignored
+
+
+def test_co3_only_alkalinity_is_titrated():  # [D4]
+    co3 = pe.balance_ions({**DEF, 'HCO3': 0.0, 'CO3': 120.0})[0]
+    hco3 = pe.balance_ions({**DEF, 'HCO3': 120.0 * 2 * 61.02 / 60.01, 'CO3': 0.0})[0]
+    a = pe.run_projection(co3, 10, 25, 75, 99.0, 10.0, auto_acid=False, manual_ph=7.0)
+    b = pe.run_projection(hco3, 10, 25, 75, 99.0, 10.0, auto_acid=False, manual_ph=7.0)
+    assert a["acid_dose_ppm"] == pytest.approx(b["acid_dose_ppm"], rel=0.03)
+    assert a["treated_ions"]["CO3"] == 0.0 and a["idx_conc"]["LSI"] is not None
+    assert a["co2_calc"] > 0
+
+
+def test_lsi_uses_total_alkalinity():  # [D5]
+    w = {**DEF, 'HCO3': 300.0, 'CO3': 60.0}
+    as_hco3 = {**w, 'HCO3': 300.0 + 60.0 * 2 * 61.02 / 60.01, 'CO3': 0.0}
+    assert pe.calculate_scaling_indices(9.0, 25, w)["LSI"] == pytest.approx(
+        pe.calculate_scaling_indices(9.0, 25, as_hco3)["LSI"], abs=0.01)
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_gypsum_warning_in_auto_and_manual_mode(auto):  # [D3]
+    p = pe.run_projection(HARD, 10, 25, 75, 99.0, 7.6, auto_acid=auto, manual_ph=5.8, target_index=0.5)
+    assert p["acid_dose_ppm"] > 0
+    assert any("consider HCl" in w for w in p["warnings"])
+    q = pe.run_projection(HARD, 10, 25, 75, 99.0, 7.6, auto_acid=auto, manual_ph=5.8, target_index=0.5,
+                          acid="HCl (33%)")
+    assert not any("consider HCl" in w for w in q["warnings"])
+
+
+def test_very_salty_concentrate_gives_message_not_crash():  # [D7]
+    salty = {k: (v * 6 if k != 'CO2' else v) for k, v in DEF.items()}
+    p = pe.run_projection(salty, 10, 25, 95, 99.0, 7.5)
+    assert p["errors"] and "range of the model" in p["errors"][0]
+
+
+def test_summary_only_claims_control_when_verified():  # [D1]
+    p = pe.run_projection(DEF, 10, 25, 75, 99.0, 7.5)
+    best = p["successes"][0]
+    name, req = best["Product"], best["Required Dose (ppm)"]
+    assert "keeps the concentrate within the product's limits" in pe.summary_text(p, name, req, 75)
+    low = pe.summary_text(p, name, req - 1.0, 75)
+    assert "keeps the concentrate" not in low and f"below the {req:g} mg/L" in low
+    weak = pe.summary_text(p, pe.CUSTOM_BLEND_NAME, 1.0, 75, recipe={"hedp": 0.01})
+    assert "keeps the concentrate" not in weak and "does not project full scale control" in weak
+    strong = pe.summary_text(p, pe.CUSTOM_BLEND_NAME, 8.0, 75, recipe={"terpolymer": 0.3, "detmpa": 0.15, "hedp": 0.1})
+    assert "keeps the concentrate within the product's limits" in strong
+
+
+def test_treatment_comparison_before_after():  # [D2]
+    import json
+    p = pe.run_projection(DEF, 10, 25, 75, 99.0, 7.5)
+    name, req = p["successes"][0]["Product"], p["successes"][0]["Required Dose (ppm)"]
+    c = pe.treatment_comparison(p, name, pe.FORMULATIONS[name], req)
+    json.dumps(c)                                                     # browser-safe, numbers only
+    i = c["keys"].index("LSI")
+    assert c["before_pct"][i] == pytest.approx(p["idx_raw_conc"]["LSI"] * 100, abs=0.01)
+    assert c["after_pct"][i] <= pe.LSI_SAFE_LIMIT * 100 + 1e-6        # at the required dose: in the safe zone
+    assert c["safe_pct"][i] == 50.0 and c["safe_pct"][c["keys"].index("CaSO4")] == pytest.approx(5.0)
+    assert c["mass_after"][0] == 0.0 and c["mass_before"][0] > 0      # CaCO3 controlled
+    assert c["danger_kg_day"] == pytest.approx(p["conc_flow_m3h"] * 24 / 1000)
+    lsi_curve = next(s["values"] for s in c["curve"] if s["label"] == "LSI")
+    assert lsi_curve[0] == pytest.approx(p["idx_conc"]["LSI"], abs=1e-3)
+    assert all(a >= b - 1e-9 for a, b in zip(lsi_curve, lsi_curve[1:]))   # falls with dose
+    under = pe.treatment_comparison(p, name, pe.FORMULATIONS[name], 1.0)
+    assert under["after_pct"][i] > 50.0 and under["mass_after"][0] > 0   # under-dosed: not safe, mass shown
+
+
+def test_acid_before_after_uses_raw_concentrate():  # [D2]
+    p = pe.run_projection(HARD, 10, 25, 75, 99.0, 7.6, auto_acid=False, manual_ph=6.5, acid="HCl (33%)")
+    c = pe.treatment_comparison(p, "Kem Watreat R 170", pe.FORMULATIONS["Kem Watreat R 170"], 6.0)
+    assert c["after_label"].startswith("With HCl + ")
+    assert c["table"][0]["before"] == pytest.approx(p["idx_raw_conc"]["LSI"], abs=1e-3)
+
+
+def test_report_charts_and_word_report():  # [D2]
+    pytest.importorskip("matplotlib")
+    docx = pytest.importorskip("docx")
+    p = pe.run_projection(DEF, 10, 25, 75, 99.0, 7.5)
+    name, req = p["successes"][0]["Product"], p["successes"][0]["Required Dose (ppm)"]
+    c = pe.treatment_comparison(p, name, pe.FORMULATIONS[name], req)
+    for kind in ("baseline", "before_after", "mass", "curve"):
+        assert pe._chart_png(kind, p, c)[:4] == b"\x89PNG"
+    meta = dict(product=name, dose=req, recovery_pct=75, rejection_pct=99, feed_flow=10, temp_c=25,
+                membrane_type="BWRO", feed_ph=7.5)
+    from io import BytesIO
+    d = docx.Document(BytesIO(pe.build_docx_report(p, meta)))
+    text = "\n".join(x.text for x in d.paragraphs)
+    for heading in ("Thermodynamic Projection (Before vs After)", "Scaling Potential Comparative Analysis",
+                    "Daily Precipitate Mass at Risk (kg/day)", f"Extended Performance Curve Matrix: {name}"):
+        assert heading in text
+    assert "placeholder" not in text.lower()
+    assert len(d.inline_shapes) == 3
