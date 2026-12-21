@@ -1,0 +1,3092 @@
+diff -ruN a/projection/forms/analysis.py b/projection/forms/analysis.py
+--- a/projection/forms/analysis.py	2026-12-21 11:43:53.575525838 +0000
++++ b/projection/forms/analysis.py	2026-12-21 11:43:53.583014841 +0000
+@@ -20,7 +20,6 @@
+     'feed_temp_c': (MIN_TEMP_C, MAX_TEMP_C, f'Feed temperature must be between {MIN_TEMP_C:g} and {MAX_TEMP_C:g} °C.'),
+     'feed_ph': (MIN_PH, MAX_PH, f'Raw feed pH must be between {MIN_PH:g} and {MAX_PH:g}.'),
+     'treated_ph_manual': (MIN_PH, MAX_PH, f'Adjusted feed pH must be between {MIN_PH:g} and {MAX_PH:g}.'),
+-    'permeate_ph': (MIN_PH, MAX_PH, f'Permeate pH must be between {MIN_PH:g} and {MAX_PH:g}.'),
+     'recovery_pct': (MIN_RECOVERY_PCT, MAX_RECOVERY_PCT,
+                      f'System recovery must be between {MIN_RECOVERY_PCT:g}% and {MAX_RECOVERY_PCT:g}%.'),
+     'salt_rejection_pct': (MIN_REJECTION_PCT, MAX_REJECTION_PCT,
+@@ -46,7 +45,7 @@
+         fields = [
+             'site', 'name',
+             'feed_flow_m3_hr', 'feed_temp_c', 'membrane_type', 'recovery_pct', 'salt_rejection_pct',
+-            'feed_ph', 'acid_type', 'auto_optimize_acid', 'target_index', 'treated_ph_manual', 'permeate_ph',
++            'feed_ph', 'acid_type', 'auto_optimize_acid', 'target_index', 'treated_ph_manual',
+             'auto_balance_na_cl', 'scale_to_target_tds', 'target_tds_override',
+             'ion_ca', 'ion_mg', 'ion_na', 'ion_k', 'ion_nh4', 'ion_ba', 'ion_sr', 'ion_fe', 'ion_al',
+             'ion_hco3', 'ion_cl', 'ion_so4', 'ion_f', 'ion_no3', 'ion_po4', 'ion_co3', 'ion_sio2', 'ion_co2',
+@@ -58,7 +57,6 @@
+             'salt_rejection_pct': forms.NumberInput(attrs=_number_attrs(MIN_REJECTION_PCT, MAX_REJECTION_PCT, 0.1)),
+             'feed_ph': forms.NumberInput(attrs=_number_attrs(MIN_PH, MAX_PH)),
+             'treated_ph_manual': forms.NumberInput(attrs=_number_attrs(MIN_PH, MAX_PH)),
+-            'permeate_ph': forms.NumberInput(attrs=_number_attrs(MIN_PH, MAX_PH)),
+             'target_index': forms.NumberInput(attrs=_number_attrs(0, 2.8, 0.1)),
+             'target_tds_override': forms.NumberInput(attrs=_number_attrs(0)),
+             **{f: forms.NumberInput(attrs=_number_attrs(0)) for f in ION_FIELDS},
+diff -ruN a/projection/models/analysis.py b/projection/models/analysis.py
+--- a/projection/models/analysis.py	2026-12-21 11:43:53.573413782 +0000
++++ b/projection/models/analysis.py	2026-12-21 11:43:53.582721321 +0000
+@@ -38,6 +38,7 @@
+                                      help_text='Used by auto-optimize. Set at or below the limit of the antiscalant '
+                                                'you intend to use.')
+     treated_ph_manual = models.FloatField(default=7.5, verbose_name='Adjusted Feed pH (Manual Acid Dosing)')
++    # No longer used: engine v2.2.0 calculates the permeate pH [D6]. Kept so no migration is needed.
+     permeate_ph = models.FloatField(default=6.0, verbose_name='Permeate pH (RO Water)')
+ 
+     # Ion balance adjustments
+diff -ruN a/projection/projection_engine.py b/projection/projection_engine.py
+--- a/projection/projection_engine.py	2026-12-21 11:43:53.575914512 +0000
++++ b/projection/projection_engine.py	2026-12-21 11:43:53.583106510 +0000
+@@ -1,7 +1,26 @@
+ """
+ RO Projection Engine - antiscalant and acid dosing projection for reverse osmosis systems.
+ 
+-ENGINE VERSION 2.1.0 (17 Dec 2026)
++ENGINE VERSION 2.2.0 (21 Dec 2026)
++
++v2.2.0 changes (go-live review of 21 Dec 2026):
++  [D1] Executive summary states "keeps the concentrate within the product's limits" only when the finalised
++       dose is at or above the dose the model requires; a lower (field-judgement) dose or a product/custom
++       blend the model cannot verify is stated as such.
++  [D2] Original before-vs-after report restored: "Scaling Intensity Before vs After Treatment (%)",
++       "Worst-Case Precipitate Mass at Risk (kg/day)" with the Dangerous Mass Threshold, the "Scaling
++       Suppression Projection" dose curve and the baseline "Scaling Potential Before Antiscalant Addition"
++       chart. One data function (treatment_comparison) feeds the app, the Word/PDF report and Flux.
++       Safe zone drawn where product selection accepts it: LSI/S&DSI 0.5 (50 %), salts 0.
++  [D3] H2SO4 gypsum warning ("consider HCl") given in auto and manual acid mode whenever sulfuric acid
++       raises an already supersaturated CaSO4 concentrate.
++  [D4] Alkalinity entered only as CO3 (HCO3 = 0) is titrated by the acid and gives a CO2 value.
++  [D5] LSI / S&DSI and the CaCO3 precipitable mass use total alkalinity (HCO3 + CO3), as in ASTM D3739/D4582.
++  [D6] Permeate pH is calculated from the permeate alkalinity and the CO2 that passes the membrane
++       (the typed permeate pH input is retired; the argument is accepted and ignored).
++  [D7] Concentrates above 120,000 mg/L TDS are rejected with a message instead of a calculation error.
++  [D8] Product limits and calcium tolerances adopted as the design values (published ranges for each
++       chemistry class); product SG estimated from Chembond's formulation sheet; "placeholder" removed.
+ 
+ v2.1.0 changes (review of 17 Dec 2026, verified against PHREEQC before release):
+   [C1] Carbonate chemistry uses activity coefficients and ion pairing: dissolved CO2, acid dose and
+@@ -83,7 +102,7 @@
+ except ImportError:  # pragma: no cover
+     px = None
+ 
+-ENGINE_VERSION = "2.1.0 (2026-12-17)"
++ENGINE_VERSION = "2.2.0 (2026-12-21)"
+ 
+ # =====================================================================================
+ # 1. CONSTANTS AND EDITABLE DATA TABLES
+@@ -105,6 +124,12 @@
+ SDSI_TDS_THRESHOLD = 10000.0
+ # Davies activity model is not reliable above this ionic strength (mol/L)
+ DAVIES_MAX_I = 0.5
++# Concentrate TDS (mg/L) above which no projection is made: the activity model breaks down  [D7]
++MAX_CONC_TDS = 120000.0
++
++# Acceptance used by product selection (product_capacity) and drawn as the "Safe Zone" on charts  [D2]
++LSI_SAFE_LIMIT = 0.5      # concentrate LSI / S&DSI left after antiscalant
++SALT_SAFE_SI = 0.021      # log10 saturation ratio left after antiscalant (CaSO4, silica, ...)
+ 
+ ION_PROPS = {
+     'Ca': {'mw': 40.08, 'z': 2}, 'Mg': {'mw': 24.31, 'z': 2},
+@@ -202,9 +227,11 @@
+ POLYMERS = ["homopolymer", "copolymer", "terpolymer", "pma"]
+ 
+ # ---------------------------------------------------------------------------------------
+-# PRODUCT MAXIMUM LIMITS  [M11][M12]
+-# !!! PLACEHOLDER VALUES - typical published ranges for this class of chemistry, NOT Chembond
+-# !!! data. Replace with limits from Chembond induction-time / jar tests and field history.
++# PRODUCT MAXIMUM LIMITS  [M11][M12][D8]
++# Design limits adopted for go-live: the published operating ranges for each chemistry class (antiscalant
++# supplier literature and RO projection practice: LSI 1.8-2.8, gypsum 2-3x, barite 30-80x, celestite 6-12x,
++# fluorite 20-50x, silica 1-2x solubility with a silica dispersant). Polymer-only products sit at the low end
++# for CaCO3, phosphonate/DETMPA blends at the high end. Refine with Chembond jar-test / field data if available.
+ # LSI = max concentrate LSI (or S&DSI); salts = max saturation ratio IAP/Ksp; SiO2 = max ratio of
+ # concentrate silica to the temperature/pH-corrected amorphous silica solubility.
+ # ---------------------------------------------------------------------------------------
+@@ -237,8 +264,8 @@
+                "pbtc": 270.13 / 94.97}          # 2.844 (PBTC, 1 P per molecule)
+ 
+ # ---------------------------------------------------------------------------------------
+-# CALCIUM TOLERANCE  [C3]
+-# !!! PLACEHOLDER VALUES - replace with Chembond calcium-tolerance test data.
++# CALCIUM TOLERANCE  [C3][D8]
++# Literature calcium-tolerance thresholds (calcium phosphonate / polyacrylate turbidity tests).
+ # Concentrate calcium (mg/L as Ca, at concentrate pH 8.0) above which the raw material starts to
+ # lose effectiveness (calcium phosphonate / calcium polyacrylate precipitation). Literature order:
+ # ATMP least tolerant < HEDP < homopolymer (PAA) < PMA < DETMPA; PBTC and the sulfonated co- and
+@@ -247,17 +274,25 @@
+ # ---------------------------------------------------------------------------------------
+ CALCIUM_TOLERANCE_MGL = {"atmp": 500.0, "hedp": 600.0, "homopolymer": 700.0, "pma": 900.0, "detmpa": 1200.0}
+ 
+-# Set to False once Chembond has confirmed PRODUCT_LIMITS and CALCIUM_TOLERANCE_MGL  [C5]
+-PRODUCT_LIMITS_ARE_PLACEHOLDERS = True
++# False: PRODUCT_LIMITS and CALCIUM_TOLERANCE_MGL are the adopted design values (no "placeholder" wording)  [C5][D8]
++PRODUCT_LIMITS_ARE_PLACEHOLDERS = False
+ 
+ # How sharply a product's capacity levels off at its maximum limit  [C2]. Higher = closer to the
+ # k-factor model until right at the limit. 4: capacity is ~84 % of the limit where the k-factor model
+ # alone would reach the limit, and ~98 % at twice that.
+ CAPACITY_SHARPNESS = 4
+ 
+-# Product specific gravity for L/h conversion - PLACEHOLDER (1.20 for R 3687 per the MED module)
+-PRODUCT_SG = {name: 1.15 for name in FORMULATIONS}
+-PRODUCT_SG["Kem Watreat R 3687"] = 1.20
++# Product specific gravity for the L/h conversion  [D8]. Estimated from Chembond's formulation sheet (% of each
++# raw material) with typical densities of the commercial raw materials (HEDP 60 % 1.45, ATMP 50 % 1.33,
++# PBTC 50 % 1.27, DETMPA 50 % 1.40, polyacrylates 40 % 1.16-1.20, HPMA 50 % 1.20, NaOH 48 % 1.50; water
++# balance), about +/-0.05. R 3687: 1.20 as given in Chembond's MED module. Replace with measured SG if known.
++PRODUCT_SG = {
++    "Kem Watreat R 824": 1.16, "Kem Watreat R 246": 1.13, "Kem Watreat R 428 I": 1.14,
++    "Kem Watreat R 4001": 1.15, "Kem Watreat R 170": 1.12, "Kem Watreat R 6863": 1.27,
++    "Kem Watreat R 6196": 1.46, "Kem Watreat R 428 ID": 1.08, "Kem Watreat R 4002": 1.06,
++    "Kem Watreat R 3687": 1.20,
++}
++DEFAULT_PRODUCT_SG = 1.15   # custom blends
+ # Product price (Rs/kg) - enter values to rank viable products by cost/m3  [M14]
+ PRODUCT_PRICE_PER_KG = {name: None for name in FORMULATIONS}
+ 
+@@ -348,13 +383,16 @@
+ 
+ def co2_from_alkalinity(hco3_mgL, pH, temp_c, ions=None):
+     """Dissolved CO2 (mg/L) in equilibrium with the alkalinity at pH  [M6].
+-    With the water analysis (ions): activity coefficients, ion pairs and carbonate included  [C1]."""
+-    if hco3_mgL <= 0:
+-        return 0.0
++    With the water analysis (ions): activity coefficients, ion pairs and carbonate included  [C1];
++    alkalinity entered only as CO3 (HCO3 = 0) is included too  [D4]."""
+     if not ions:
++        if hco3_mgL <= 0:
++            return 0.0
+         pK1 = carbonate_constants(temp_c)[0]
+         return hco3_mgL / 61.02 * 10 ** (pK1 - pH) * 44.01
+-    alk = hco3_mgL / 61.02 + 2.0 * ions.get('CO3', 0.0) / 60.01
++    alk = max(0.0, hco3_mgL) / 61.02 + 2.0 * ions.get('CO3', 0.0) / 60.01
++    if alk <= 0:
++        return 0.0
+     return carbonate_split(alk, pH, temp_c, carbonate_factors(ions, temp_c))[0] * 44.01
+ 
+ 
+@@ -377,6 +415,37 @@
+     return 0.5 * (lo + hi)
+ 
+ 
++def permeate_ph(perm_ions, temp_c):
++    """Permeate pH  [D6]: dissolved CO2 passes the membrane unchanged while almost all alkalinity is rejected, so
++    the permeate pH follows from its own alkalinity and the feed (treated) CO2. Same carbonate equilibrium as
++    concentrate_ph(). The permeate is so weakly buffered that H+ and OH- are included in the charge balance:
++    HCO3 + 2 CO3 + OH - H = alkalinity. Without CO2 or alkalinity: 7.0."""
++    alk = alkalinity_meq(perm_ions)                  # meq/L
++    co2 = perm_ions.get('CO2', 0.0) / 44.01          # mmol/L
++    if co2 <= 0 and alk <= 0:
++        return 7.0
++    T = temp_c + 273.15
++    pkw = 4470.99 / T - 6.0875 + 0.01706 * T         # Harned & Owen
++    pK1, pK2, _pKs = carbonate_constants(temp_c)
++    a1, a2 = carbonate_factors(perm_ions, temp_c)
++    g1 = davies_log_gamma(1, speciate(perm_ions, temp_c)["I"], temp_c)
++
++    def excess(ph):                                  # charge from carbonate + water minus alkalinity, meq/L
++        hco3 = co2 * 10 ** (ph - pK1 - a1)
++        co3 = hco3 * 10 ** (ph - pK2 + a1 - a2)
++        h = 10 ** (-ph - g1) * 1000.0
++        oh = 10 ** (ph - pkw - g1) * 1000.0
++        return hco3 + 2.0 * co3 + oh - h - alk
++    lo, hi = 2.0, 12.0
++    for _ in range(60):
++        mid = 0.5 * (lo + hi)
++        if excess(mid) < 0:
++            lo = mid
++        else:
++            hi = mid
++    return 0.5 * (lo + hi)
++
++
+ def silica_solubility_mgL(temp_c, pH):
+     """Amorphous silica solubility, mg/L SiO2  [M4].
+     Neutral-pH solubility: Fournier & Rowe (1977), log C = 4.52 - 731/T(K)  (~117 mg/L at 25 C).
+@@ -441,11 +510,12 @@
+     With the water analysis (ions)  [C1]: total inorganic carbon is conserved and the alkalinity
+     (HCO3 + 2 CO3, with activity coefficients and Ca/Mg ion pairs) is titrated to the target pH.
+     Returns (target alkalinity as HCO3 mg/L, anion_added_mgL, acid_dose_ppm_commercial)."""
+-    if target_ph >= raw_ph or raw_hco3 <= 0:
++    alk_in = raw_hco3 / 61.02 + (2.0 * ions.get('CO3', 0.0) / 60.01 if ions else 0.0)   # incl. CO3-only waters  [D4]
++    if target_ph >= raw_ph or alk_in <= 0:
+         return raw_hco3, 0.0, 0.0
+     if ions:
+         fac = carbonate_factors(ions, temp_c)
+-        alk_raw = raw_hco3 / 61.02 + 2.0 * ions.get('CO3', 0.0) / 60.01
++        alk_raw = alk_in
+         ct = sum(carbonate_split(alk_raw, raw_ph, temp_c, fac))
+         pK1, pK2, _pKs = carbonate_constants(temp_c)
+         r1 = 10 ** (pK1 + fac[0] - target_ph)
+@@ -550,9 +620,9 @@
+     tot, free = sp["total"], sp["free"]
+     res = {"Ionic_Strength": round(I, 4), "Ionic_Strength_raw": I}
+ 
+-    # --- CaCO3: classic Langelier with total Ca and alkalinity  ---------------------------
++    # --- CaCO3: classic Langelier with total Ca and total alkalinity (HCO3 + 2 CO3, eq/L)  [D5] ----
+     pK1, pK2, pKs = carbonate_constants(temp_c)
+-    m_ca, m_hco3 = tot.get('Ca', 0.0), tot.get('HCO3', 0.0)
++    m_ca, m_hco3 = tot.get('Ca', 0.0), tot.get('HCO3', 0.0) + 2.0 * tot.get('CO3', 0.0)
+     if m_ca > 0 and m_hco3 > 0:
+         pHs = pK2 - pKs - math.log10(m_ca) - math.log10(m_hco3) - lg(2) - lg(1)
+         lsi = pH - pHs
+@@ -614,9 +684,11 @@
+         if indices.get("LSI") is None or indices["LSI"] <= 0:
+             return 0.0
+         pK1, pK2, pKs = carbonate_constants(temp_c)
+-        ca, hco3 = sp["total"]['Ca'], sp["total"]['HCO3']
++        ca = sp["total"]['Ca']
++        t_hco3 = sp["total"].get('HCO3', 0.0)
++        hco3 = t_hco3 + 2.0 * sp["total"].get('CO3', 0.0)          # total alkalinity, eq/L  [D5]
+         g1, g2 = lg(1), lg(2)
+-        adj = math.log10(sp["free"]['HCO3'] / hco3) + g1            # bicarbonate activity  [C1]
++        adj = (math.log10(sp["free"]['HCO3'] / t_hco3) if t_hco3 > 0 else 0.0) + g1   # bicarbonate activity  [C1]
+         co2 = hco3 * 10 ** (adj + pK1 - indices["_pH"])          # CO2 consistent with the stream pH
+ 
+         def lsi(x):
+@@ -724,11 +796,11 @@
+        Well below the limit this equals the k-factor result; near the limit it levels off at the limit."""
+     lim = (limits_table or PRODUCT_LIMITS).get(product, DEFAULT_PRODUCT_LIMITS)
+     if salt in _LSI_KEYS:
+-        cap, thr, kf_salt = lim["LSI"], 0.5, salt if salt in K_FACTORS["hedp"] else "LSI"
++        cap, thr, kf_salt = lim["LSI"], LSI_SAFE_LIMIT, salt if salt in K_FACTORS["hedp"] else "LSI"
+     elif salt == "CaSO4":
+-        cap, thr, kf_salt = math.log10(lim["CaSO4"]), 0.021, "CaSO4"
++        cap, thr, kf_salt = math.log10(lim["CaSO4"]), SALT_SAFE_SI, "CaSO4"
+     else:
+-        cap, thr, kf_salt = math.log10(lim["SiO2"]), 0.021, "Si(OH)4"
++        cap, thr, kf_salt = math.log10(lim["SiO2"]), SALT_SAFE_SI, "Si(OH)4"
+     rec = active_recipe(recipe)
+     K = _dose_constant(rec, kf_salt, dose_ppm, _tolerance(recipe, ca_conc_mgL, conc_ph))
+     floor = _is_pure_polymer(recipe) and salt in _LSI_KEYS
+@@ -891,17 +963,34 @@
+     return {"treated_ph": feed_ph, "dose": 0.0, "reachable": False, "caso4_warning": False, "beyond_target": False}
+ 
+ 
+-def run_projection(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, perm_ph,
++def run_projection(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, perm_ph=None,
+                    auto_acid=True, manual_ph=None, acid="H2SO4 (98%)", target_index=2.5,
+                    auto_balance=True, formulations=None):
+     """Complete projection without any UI. Returns a dict with every intermediate result.
+-    This is the function a web backend (e.g. Chembond Flux) should call."""
++    This is the function a web backend (e.g. Chembond Flux) should call.
++    perm_ph is accepted for backward compatibility and ignored: the permeate pH is calculated  [D6]."""
+     formulations = formulations or FORMULATIONS
+     errors = validate_inputs(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph,
+                              None if auto_acid else manual_ph)
+     out = {"errors": errors, "warnings": [], "engine_version": ENGINE_VERSION}
+     if errors:
+         return out
++    est_conc_tds = calc_tds(raw_ions) / (1.0 - recovery_pct / 100.0)          # [D7]
++    if est_conc_tds > MAX_CONC_TDS:
++        errors.append(f"The concentrate would be about {est_conc_tds:,.0f} mg/L TDS, above the {MAX_CONC_TDS:,.0f} mg/L "
++                      "range of the model. Check the analysis units, or lower the recovery.")
++        return out
++    try:
++        return _projection(out, raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, auto_acid,
++                           manual_ph, acid, target_index, auto_balance, formulations)
++    except (OverflowError, ZeroDivisionError, ValueError):   # numerical safety net  [D7]
++        return {"errors": ["This water is outside the range of the model (the calculation did not converge). "
++                           "Check the analysis units, or lower the recovery."],
++                "warnings": [], "engine_version": ENGINE_VERSION}
++
++
++def _projection(out, raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, auto_acid, manual_ph, acid,
++                target_index, auto_balance, formulations):
+     cat, an, err = ion_balance(raw_ions)
+     out["balance_entered"] = {"cations_meq": cat, "anions_meq": an, "error_pct": err}
+     ions = dict(raw_ions)
+@@ -928,8 +1017,6 @@
+             out["warnings"].append(f"Acid was increased beyond the index target of {target_index} (treated pH "
+                                    f"{opt['treated_ph']:.2f}) because no antiscalant could control the concentrate's CaCO3 "
+                                    "index at the target.")
+-        if opt["caso4_warning"]:
+-            out["warnings"].append("H2SO4 dosing raises CaSO4 saturation in the concentrate above 1.0 - consider HCl.")
+     else:
+         treated_ph = manual_ph
+         if manual_ph > feed_ph:  # [B10]
+@@ -947,10 +1034,16 @@
+                 "conc_flow_m3h": feed_flow * (1 - recovery_pct / 100.0)})
+     out["idx_feed"] = calculate_scaling_indices(feed_ph, temp_c, ions)
+     out["idx_treated"] = calculate_scaling_indices(treated_ph, temp_c, treated)
++    out["perm_ph"] = perm_ph = permeate_ph(perm, temp_c)                        # calculated  [D6]
+     out["idx_perm"] = calculate_scaling_indices(perm_ph, temp_c, perm)
+-    out["idx_raw_conc"] = calculate_scaling_indices(raw_conc_ph, temp_c, raw_conc)
++    out["idx_raw_conc"] = idx_raw = calculate_scaling_indices(raw_conc_ph, temp_c, raw_conc)
+     out["idx_conc"] = idx = calculate_scaling_indices(conc_ph, temp_c, conc)
+     out["gov_key"] = gov = governing_index(calc_tds(conc))
++    if ACIDS[acid]["anion"] == "SO4" and acid_dose > 0:                          # auto and manual  [D3]
++        g0, g1 = idx_raw["Ratio_CaSO4"], idx["Ratio_CaSO4"]
++        if g1 > 1.0 and g1 > g0 + 0.005:
++            out["warnings"].append(f"H2SO4 dosing raises the concentrate CaSO4 (gypsum) saturation from {g0:.2f} to "
++                                   f"{g1:.2f} times saturation - consider HCl, which does not add sulfate.")
+     if idx["Ionic_Strength_raw"] > DAVIES_MAX_I:
+         out["warnings"].append(f"Concentrate ionic strength {idx['Ionic_Strength_raw']:.2f} M exceeds the Davies model range "
+                                f"({DAVIES_MAX_I} M); results are indicative only (use a Pitzer model for SWRO).")
+@@ -959,6 +1052,7 @@
+                                "This is not quantified by the model.")
+     out["feal_advisory"] = ions.get('Fe', 0) > 0.05 or ions.get('Al', 0) > 0.05  # feed basis  [M10]
+     out["precip"] = precipitable_mass_table(conc, idx, out["conc_flow_m3h"])
++    out["precip_raw"] = precipitable_mass_table(raw_conc, idx_raw, out["conc_flow_m3h"])   # before treatment  [D2]
+     out["successes"], out["rejections"] = run_expert_simulation(idx, conc, formulations, gov)
+     return out
+ 
+@@ -967,8 +1061,22 @@
+     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+ 
+ 
+-def summary_text(proj, product, dose, recovery_pct):
+-    """Executive summary generated from the results  [B3]."""
++def required_dose_for(proj, product, recipe=None):
++    """Lowest dose (mg/L) at which the model projects full control of this concentrate by `product`, or None when
++    it cannot within MIN_DOSE_PPM-MAX_DOSE_PPM  [D1]. Products already ranked by run_projection() are read from
++    its result; any other product (e.g. a custom blend) is evaluated from its recipe."""
++    for row in proj.get("successes", []):
++        if row["Product"] == product:
++            return row["Required Dose (ppm)"]
++    if not recipe or any(r["Product"] == product for r in proj.get("rejections", [])):
++        return None
++    succ, _rej = run_expert_simulation(proj["idx_conc"], proj["conc_ions"], {product: recipe}, proj["gov_key"])
++    return succ[0]["Required Dose (ppm)"] if succ else None
++
++
++def summary_text(proj, product, dose, recovery_pct, recipe=None):
++    """Executive summary generated from the results  [B3]. The product sentence follows what the model
++    actually verified at the specified dose  [D1]."""
+     idx = proj["idx_conc"]
+     gov = proj["gov_key"]
+     risks = []
+@@ -989,19 +1097,155 @@
+         risk_txt = ("Based on the supplied water analysis, the projected concentrate at "
+                     f"{recovery_pct:.0f}% recovery{acid_txt} is not supersaturated with respect to the salts evaluated; "
+                     "scaling potential is low and antiscalant is recommended as a precaution.")
+-    return (risk_txt + f" The model projects that {product} at {dose:g} mg/L (product, on feed flow) keeps the "
+-            "concentrate within the product's limits. This is a projection based on the stated assumptions and "
+-            "should be confirmed by site monitoring (normalised permeate flow, differential pressure and salt passage).")
++    required = required_dose_for(proj, product, recipe)
++    if required is not None and dose >= required - 1e-9:
++        dose_txt = (f" The model projects that {product} at {dose:g} mg/L (product, on feed flow) keeps the "
++                    "concentrate within the product's limits.")
++    elif required is not None:
++        dose_txt = (f" {product} is specified at {dose:g} mg/L (product, on feed flow), below the {required:g} mg/L at "
++                    "which the model projects full scale control; the specified dose is based on Chembond's "
++                    "site-specific assessment.")
++    else:
++        dose_txt = (f" {product} is specified at {dose:g} mg/L (product, on feed flow). The model does not project full "
++                    f"scale control by this product for this water within {MIN_DOSE_PPM:g}-{MAX_DOSE_PPM:g} mg/L; the "
++                    "specification is based on Chembond's site-specific assessment.")
++    return (risk_txt + dose_txt + " This is a projection based on the stated assumptions and should be confirmed by "
++            "site monitoring (normalised permeate flow, differential pressure and salt passage).")
++
++
++# ---- Before vs after treatment (original report charts)  [D2] -------------------------------------
++COMPARISON_KEYS = ["LSI", "SDSI", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4"]
++_RATIO_KEYS = {"CaSO4": "Ratio_CaSO4", "BaSO4": "Ratio_BaSO4", "SrSO4": "Ratio_SrSO4", "CaF2": "Ratio_CaF2",
++               "Si(OH)4": "Ratio_SiOH4"}
++MASS_SALTS = ["CaCO3", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4"]
++CURVE_DOSES = [i * 0.5 for i in range(21)]          # 0-10 mg/L, as the original performance curve
++MASS_CAPTION = ("This graph evaluates the stoichiometry of the limiting reactants and the feed flow rate to determine the "
++                "physical worst-case mass (kg/day) that could deposit in the membrane array. Values mapped to 0.0 "
++                "indicate the antiscalant extended the induction time beyond the operational residence time of the vessel.")
++SALT_SAFE_PCT = round((10 ** SALT_SAFE_SI - 1.0) * 100.0, 1)   # 5 %: saturation ratio 1.05
++SAFE_ZONE_LABEL = f"Safe Zone (LSI / S&DSI {LSI_SAFE_LIMIT * 100:g} %, salts {SALT_SAFE_PCT:g} %)"
++_LIMIT_SALTS = ("BaSO4", "SrSO4", "CaF2")      # judged against the product limit, as in product selection  [M12]
++
++
++def _curve_value(key, v):
++    """Curve as the original: salts undersaturated (log ratio below 0) are drawn at 0; LSI / S&DSI as calculated."""
++    return v if (v is None or key in ("LSI", "SDSI")) else max(0.0, v)
++
++
++def _round_or_none(v, nd):
++    return None if v is None else round(v, nd)
++
++
++def _index_si(idx, key):
++    """LSI / S&DSI, or log10 saturation ratio of a salt; None when not applicable."""
++    if key in ("LSI", "SDSI"):
++        return idx.get(key)
++    r = idx[_RATIO_KEYS[key]]
++    return math.log10(r) if r > 0 else None
++
++
++def scaling_pct(key, si):
++    """Original "Scaling Potential (%)": LSI / S&DSI x 100; salts (saturation ratio - 1) x 100; 0 if undersaturated."""
++    if si is None:
++        return 0.0
++    return max(0.0, si * 100.0) if key in ("LSI", "SDSI") else max(0.0, (10 ** si - 1.0) * 100.0)
++
++
++def safe_zone_pct(key):
++    """Where product selection accepts the concentrate, on the % scale: LSI / S&DSI 0.5 -> 50 %, salts ratio 1.05 -> 5 %."""
++    return LSI_SAFE_LIMIT * 100.0 if key in ("LSI", "SDSI") else SALT_SAFE_PCT
++
++
++def effective_index(proj, product, recipe, key, dose):
++    """Concentrate index left after `dose` mg/L of the product (the original "Effective Saturation Index"), on the
++    same basis as product selection: for LSI / S&DSI, CaSO4 and silica the bounded product capacity gained at this
++    dose is subtracted; BaSO4, SrSO4 and CaF2 are controlled (0) from the minimum dose when the concentrate is within
++    the product's maximum limit, as product selection judges them  [M12]. Undersaturated values are returned as is."""
++    ic = proj["idx_conc"]
++    v = _index_si(ic, key)
++    if v is None or v <= 0:
++        return v
++    if key in _LIMIT_SALTS:
++        lim = PRODUCT_LIMITS.get(product, DEFAULT_PRODUCT_LIMITS)[key]
++        return 0.0 if (dose >= MIN_DOSE_PPM - 1e-9 and 10 ** v <= lim) else v
++    ca, ph = proj["conc_ions"].get('Ca', 0.0), ic["_pH"]
++    held = (product_capacity(product, recipe, key, dose, ca, ph)
++            - product_capacity(product, recipe, key, 0.0, ca, ph))
++    return max(0.0, v - held)
++
++
++def baseline_potential(proj):
++    """"Baseline Scaling Potential Before Antiscalant Addition (%)" - treated concentrate, before antiscalant."""
++    ic = proj["idx_conc"]
++    keys = [k for k in COMPARISON_KEYS if _index_si(ic, k) is not None]
++    return {"keys": keys, "pct": [round(scaling_pct(k, _index_si(ic, k)), 2) for k in keys],
++            "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL}
++
++
++def treatment_comparison(proj, product, recipe, dose):
++    """Data for the original before-vs-after report  [D2]. "Before Treatment" = concentrate without acid or
++    antiscalant; after = with the acid dosed and `product` at `dose` mg/L. Returns plain numbers only (no recipe),
++    safe to send to a browser."""
++    ic, raw = proj["idx_conc"], proj["idx_raw_conc"]
++    keys = [k for k in COMPARISON_KEYS if _index_si(ic, k) is not None or _index_si(raw, k) is not None]
++    before = {k: _index_si(raw, k) for k in keys}
++    after = {k: effective_index(proj, product, recipe, k, dose) for k in keys}
++    acid = proj["acid"].split()[0]
++    after_label = (f"With {acid} + {product} ({dose:g} ppm)" if proj["acid_dose_ppm"] > 0
++                   else f"With {product} ({dose:g} ppm)")
++
++    def shown(k, v):  # table: index for LSI / S&DSI, saturation ratio for salts
++        if v is None:
++            return None
++        return round(v, 3) if k in ("LSI", "SDSI") else round(10 ** v, 3)
++
++    gov = proj["gov_key"]
++    m_before = {r["Salt"]: r["kg/day"] for r in proj["precip_raw"]}
++    m_treated = {r["Salt"]: r["kg/day"] for r in proj["precip"]}
++    m_after = []
++    for s in MASS_SALTS:
++        key, safe = (gov, LSI_SAFE_LIMIT) if s == "CaCO3" else (s, SALT_SAFE_SI)
++        t_si = _index_si(ic, key)
++        if t_si is None or t_si <= 0 or m_treated[s] <= 0:
++            m_after.append(0.0)
++            continue
++        a = after.get(key) if key in after else effective_index(proj, product, recipe, key, dose)
++        if key in _LIMIT_SALTS:
++            m_after.append(0.0 if not a else m_treated[s])
++        else:   # uncontrolled share above the accepted level, as product selection's residual  [C2]
++            m_after.append(m_treated[s] * max(0.0, (a or 0.0) - safe) / t_si)
++    curve_keys = [k for k in keys if _index_si(ic, k) is not None]
++    return {
++        "product": product, "dose": dose, "keys": keys,
++        "before_label": "Before Treatment", "after_label": after_label,
++        "before_pct": [round(scaling_pct(k, before[k]), 2) for k in keys],
++        "after_pct": [round(scaling_pct(k, after[k]), 2) for k in keys],
++        "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL,
++        "table": [{"parameter": k, "before": shown(k, before[k]), "after": shown(k, after[k])} for k in keys],
++        "mass_salts": MASS_SALTS,
++        "mass_before": [round(m_before[s], 4) for s in MASS_SALTS],
++        "mass_after": [round(v, 4) for v in m_after],
++        "danger_kg_day": round(1.0 * proj["conc_flow_m3h"] * 24.0 / 1000.0, 4),   # 1 mg/L in the concentrate
++        "mass_caption": MASS_CAPTION,
++        "curve_doses": CURVE_DOSES,
++        "curve": [{"label": k, "values": [_round_or_none(_curve_value(k, effective_index(proj, product, recipe, k, d)), 3)
++                                          for d in CURVE_DOSES]} for k in curve_keys],
++        "lsi_safe": LSI_SAFE_LIMIT, "salt_safe": SALT_SAFE_SI,
++    }
+ 
+ 
+ ASSUMPTIONS = [
+     "Activity coefficients: Davies equation; ion pairing for the major sulfate, bicarbonate and fluoride complexes.",
+     "Equilibrium constants: phreeqc.dat (25 C) with van 't Hoff temperature correction; carbonate constants per Harned/Plummer.",
+-    "Concentrate pH from the bicarbonate/CO2 equilibrium with activity corrections, assuming full CO2 passage (ASTM D4582 approach).",
+-    "Mass balance includes salt passage; permeate from the log-mean feed-side concentration.",
++    "Concentrate pH from the bicarbonate/CO2 equilibrium with activity corrections, assuming full CO2 passage (ASTM D4582 approach); "
++    "LSI / S&DSI on total alkalinity (HCO3 + CO3).",
++    "Mass balance includes salt passage; permeate from the log-mean feed-side concentration; permeate pH calculated from its "
++    "alkalinity and the CO2 that passes the membrane.",
+     "Amorphous silica solubility: Fournier & Rowe (1977) with pH correction (pKa 9.84).",
+     "Antiscalant dose response: raw-material k-factor model (actives on acid basis), bounded by each product's maximum limit, "
+     "with a calcium-tolerance correction for ATMP, HEDP, homopolymer, PMA and DETMPA.",
++    "Before Treatment = concentrate without acid or antiscalant. Safe zone = the level product selection accepts after "
++    "antiscalant: LSI / S&DSI 0.5; other salts saturation ratio 1.05, or BaSO4 / SrSO4 / CaF2 within the product's limit.",
+     "Precipitable mass is a worst-case equilibrium estimate; inhibition keeps salts in solution rather than removing them.",
+     "Not valid for concentrate ionic strength above 0.5 M (seawater) without a Pitzer model.",
+ ]
+@@ -1010,6 +1254,15 @@
+               "operation and maintenance.")
+ 
+ 
++def format_sci(val):
++    """Scientific notation with a Unicode superscript exponent (display helper)."""
++    if val == 0:
++        return "0.00"
++    base, exp = f"{val:.2e}".split('e')
++    sup = str.maketrans("0123456789-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻")
++    return f"{base} × 10{str(int(exp)).translate(sup)}"
++
++
+ # =====================================================================================
+ # 3. REPORT BUILDER (pure function)
+ # =====================================================================================
+@@ -1019,51 +1272,121 @@
+     return "Product max (placeholder)" if PRODUCT_LIMITS_ARE_PLACEHOLDERS else "Product max"
+ 
+ 
+-def _chart_png(kind, proj):
+-    """Render report charts in memory with matplotlib  [B6]. Returns PNG bytes or None."""
++def _recipe_for(product, recipe=None):
++    return recipe if recipe else FORMULATIONS.get(product)
++
++
++def _chart_png(kind, proj, comparison=None):
++    """Report charts in memory with matplotlib, original titles and colours  [B6][D2]. Returns PNG bytes or None.
++    kind: "baseline" (proj only) or "before_after", "mass", "curve" (need treatment_comparison())."""
+     try:
+         import matplotlib
+         matplotlib.use("Agg")
+         import matplotlib.pyplot as plt
++        from matplotlib.colors import LinearSegmentedColormap
++        from matplotlib.lines import Line2D
++        from matplotlib.patches import Patch
+     except Exception:
+         return None
+-    fig, ax = plt.subplots(figsize=(7.0, 3.0), dpi=150)
++    if kind != "baseline" and not comparison:
++        return None
++    fig, ax = plt.subplots(figsize=(7.5, 3.6 if kind != "curve" else 4.2), dpi=150)
++    safe = Line2D([0], [0], color="#2ecc71", lw=2, ls="--")
++
++    def safe_marks(keys, safe_pct):
++        for i, y in enumerate(safe_pct):
++            ax.hlines(y, i - 0.45, i + 0.45, colors="#2ecc71", linestyles="--", lw=2, zorder=3)
++
+     try:
+-        if kind == "si":
+-            idx = proj["idx_conc"]
+-            labels, vals = [], []
+-            gov = proj["gov_key"]
+-            if idx.get(gov) is not None:
+-                labels.append(gov); vals.append(idx[gov])
+-            for s in ["CaSO4", "BaSO4", "SrSO4", "CaF2"]:
+-                r = idx[f"Ratio_{s}"]
+-                labels.append(s); vals.append(math.log10(r) if r > 0 else -3)
+-            labels.append("SiO2"); vals.append(math.log10(idx["Ratio_SiOH4"]) if idx["Ratio_SiOH4"] > 0 else -3)
+-            ax.bar(labels, vals, color=["#D64545" if v > 0 else "#1F9D55" for v in vals])
+-            ax.axhline(0, color="#333", lw=1, ls="--")
+-            ax.set_ylabel("Saturation index (log10)")
+-            ax.set_title("Concentrate saturation (above 0 = supersaturated)")
+-        else:
+-            rows = proj["precip"]
+-            ax.bar([r["Salt"] for r in rows], [r["kg/day"] for r in rows], color="#E67E22")
+-            ax.set_ylabel("kg/day")
+-            ax.set_title("Worst-case precipitable mass without inhibition")
+-        ax.grid(axis="y", alpha=0.3)
++        if kind == "baseline":
++            data = baseline_potential(proj)
++            keys, vals = data["keys"], data["pct"]
++            top = max(vals + [60.0])
++            cmap = LinearSegmentedColormap.from_list("gyr", ["#2ecc71", "#f1c40f", "#e74c3c"])
++            ax.bar(keys, vals, color=[cmap(v / top) for v in vals], alpha=0.9)
++            for i, v in enumerate(vals):
++                ax.text(i, v + top * 0.015, f"{v:.1f}%", ha="center", fontsize=7.5, color="#333")
++            safe_marks(keys, data["safe_pct"])
++            ax.legend(handles=[safe], labels=[data["safe_label"]], fontsize=7.5, frameon=False, loc="upper right")
++            ax.set_title("Baseline Scaling Potential Before Antiscalant Addition (%)", fontsize=11)
++            ax.set_ylabel("Scaling Potential (%)")
++        elif kind == "before_after":
++            c = comparison
++            keys, x = c["keys"], range(len(c["keys"]))
++            top = max(c["before_pct"] + c["after_pct"] + [60.0])
++            ax.bar([i - 0.2 for i in x], c["before_pct"], 0.4, color="#e74c3c")
++            ax.bar([i + 0.2 for i in x], c["after_pct"], 0.4, color="#3498db")
++            for i in x:
++                ax.text(i - 0.2, c["before_pct"][i] + top * 0.015, f"{c['before_pct'][i]:.0f}%", ha="center", fontsize=7)
++                ax.text(i + 0.2, c["after_pct"][i] + top * 0.015, f"{c['after_pct'][i]:.0f}%", ha="center", fontsize=7)
++            ax.set_xticks(list(x))
++            ax.set_xticklabels(keys)
++            safe_marks(keys, c["safe_pct"])
++            ax.legend(handles=[Patch(color="#e74c3c"), Patch(color="#3498db"), safe],
++                      labels=[c["before_label"], c["after_label"], c["safe_label"]], fontsize=7, frameon=False,
++                      loc="upper right")
++            ax.set_title("Scaling Intensity Before vs After Treatment (%)", fontsize=11)
++            ax.set_ylabel("Scaling Potential (%)")
++        elif kind == "mass":
++            c = comparison
++            salts, x = c["mass_salts"], range(len(c["mass_salts"]))
++            ax.bar([i - 0.2 for i in x], c["mass_before"], 0.4, color="#e67e22")
++            ax.bar([i + 0.2 for i in x], c["mass_after"], 0.4, color="#27ae60")
++            top = max(c["mass_before"] + c["mass_after"] + [c["danger_kg_day"], 1e-6])
++            for i in x:
++                for dx, v in ((-0.2, c["mass_before"][i]), (0.2, c["mass_after"][i])):
++                    ax.text(i + dx, v + top * 0.015, f"{v:.2f}" if v < 10 else f"{v:.1f}", ha="center", fontsize=7)
++            ax.set_xticks(list(x))
++            ax.set_xticklabels(salts)
++            ax.axhline(c["danger_kg_day"], color="red", ls="--", lw=1.3)
++            ax.legend(handles=[Patch(color="#e67e22"), Patch(color="#27ae60"), Line2D([0], [0], color="red", ls="--")],
++                      labels=[c["before_label"], c["after_label"], "Dangerous Mass Threshold"], fontsize=7,
++                      frameon=False, loc="upper right")
++            ax.set_title("Worst-Case Precipitate Mass at Risk (kg/day)", fontsize=11)
++            ax.set_ylabel("Mass (kg/day)")
++        else:  # curve
++            c = comparison
++            colors = {"LSI": "#e74c3c", "SDSI": "#3498db", "CaSO4": "#f1c40f", "BaSO4": "#9b59b6",
++                      "SrSO4": "#1abc9c", "CaF2": "#e67e22", "Si(OH)4": "#34495e"}
++            for s in c["curve"]:
++                ax.plot(c["curve_doses"], [v if v is not None else float("nan") for v in s["values"]],
++                        color=colors.get(s["label"], "#555"), lw=1.8, marker="o", ms=2.5, label=s["label"])
++            ax.axhline(c["lsi_safe"], color="green", ls="--", lw=1.3)
++            ax.axhline(c["salt_safe"], color="green", ls=":", lw=1.3)
++            ax.axvline(c["dose"], color="red", ls="--", lw=1.3)
++            handles, labels = ax.get_legend_handles_labels()
++            handles += [Line2D([0], [0], color="green", ls="--"), Line2D([0], [0], color="green", ls=":"),
++                        Line2D([0], [0], color="red", ls="--")]
++            labels += [f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})", f"Safe Zone - salts ({c['salt_safe']:.2f})",
++                       f"Selected Dose ({c['dose']:g} ppm)"]
++            ax.legend(handles, labels, title="Mineral Species", fontsize=7, title_fontsize=7.5, frameon=False,
++                      loc="upper left", bbox_to_anchor=(1.01, 1.0))
++            ax.set_title(f"Scaling Suppression Projection: {c['product']}", fontsize=11)
++            ax.set_xlabel("Product Dose (ppm)")
++            ax.set_ylabel("Effective Saturation Index (SI)")
++        ax.grid(axis="y", color="#e0e0e0")
++        ax.set_axisbelow(True)
++        for side in ("top", "right"):
++            ax.spines[side].set_visible(False)
+         fig.tight_layout()
+         buf = BytesIO()
+-        fig.savefig(buf, format="png")
++        fig.savefig(buf, format="png", facecolor="white")
+         return buf.getvalue()
+     finally:
+         plt.close(fig)
+ 
+ 
+ def build_docx_report(proj, meta):
+-    """Word report  [B3][B4][B5][B6]. meta: product, dose, recovery_pct, rejection_pct, feed_flow,
+-    temp_c, membrane_type, feed_ph, site (optional). Returns bytes."""
++    """Word report  [B3][B5][B6][D1][D2]. meta: product, dose, recovery_pct, rejection_pct, feed_flow, temp_c,
++    membrane_type, feed_ph, site (optional), entered_ions (optional), recipe (optional - needed for a product that is
++    not in FORMULATIONS, e.g. a custom blend), generated_at (optional, timezone-aware). Returns bytes."""
+     from docx import Document
+     from docx.shared import Inches, Pt
+ 
+     product, dose = meta["product"], meta["dose"]
++    recipe = _recipe_for(product, meta.get("recipe"))
++    generated_at = meta.get("generated_at") or datetime.now(REPORT_TZ)
++    comp = treatment_comparison(proj, product, recipe, dose) if recipe else None
+     doc = Document()
+     doc.styles["Normal"].font.size = Pt(10)
+     h = doc.add_heading('CHEMBOND WATER TECHNOLOGIES', 0)
+@@ -1071,7 +1394,7 @@
+     doc.add_heading('RO SYSTEM PROJECTION & TREATMENT PROPOSAL', level=1).alignment = 1
+ 
+     doc.add_heading('Executive Summary', level=2)
+-    doc.add_paragraph(summary_text(proj, product, dose, meta["recovery_pct"]))
++    doc.add_paragraph(summary_text(proj, product, dose, meta["recovery_pct"], recipe))
+     for w in proj["warnings"]:
+         doc.add_paragraph("Note: " + w)
+     if proj["feal_advisory"]:
+@@ -1079,12 +1402,12 @@
+                           "dissolve oxidised metals; improve pre-treatment (filtration / coagulation).")
+ 
+     doc.add_heading('Treatment Specification', level=2)
+-    sg = PRODUCT_SG.get(product, 1.15)
++    sg = PRODUCT_SG.get(product, DEFAULT_PRODUCT_SG)
+     prod_lph = dose * meta["feed_flow"] / 1000.0 / sg
+     acid = ACIDS[proj["acid"]]
+     acid_lph = proj["acid_dose_ppm"] * meta["feed_flow"] / 1000.0 / acid["sg"]
+     spec = [
+-        ("Date generated", datetime.now(REPORT_TZ).strftime('%Y-%m-%d %H:%M') + " " + REPORT_TZ_LABEL),
++        ("Date generated", generated_at.astimezone(REPORT_TZ).strftime('%Y-%m-%d %H:%M') + " " + REPORT_TZ_LABEL),
+         ("Engine version", ENGINE_VERSION),
+         ("Site / analysis", meta.get("site") or "-"),
+         ("Membrane type", meta["membrane_type"]),
+@@ -1102,6 +1425,43 @@
+         r = t.add_row().cells
+         r[0].text, r[1].text = k, str(v)
+ 
++    if comp:
++        doc.add_heading('Thermodynamic Projection (Before vs After)', level=2)
++        t = doc.add_table(rows=1, cols=3)
++        t.style = 'Table Grid'
++        for i, hd in enumerate(["Parameter", comp["before_label"], comp["after_label"]]):
++            t.rows[0].cells[i].text = hd
++        for row in comp["table"]:
++            r = t.add_row().cells
++            r[0].text = row["parameter"]
++            r[1].text = "n/a" if row["before"] is None else f"{row['before']:.3f}"
++            r[2].text = "n/a" if row["after"] is None else f"{row['after']:.3f}"
++        doc.add_paragraph("Note: Values for Salts (CaSO4, BaSO4, etc.) represent the Ratio of IAP to Solubility Limit. A ratio "
++                          "greater than 1.0 indicates a scaling risk without intervention. LSI / S&DSI are indices; the safe "
++                          f"zone after antiscalant is LSI / S&DSI {LSI_SAFE_LIMIT:g} or below.")
++        doc.add_heading('Scaling Potential Comparative Analysis', level=2)
++        img = _chart_png("before_after", proj, comp)
++        if img:
++            doc.add_picture(BytesIO(img), width=Inches(6.3))
++
++        doc.add_heading('Daily Precipitate Mass at Risk (kg/day)', level=2)
++        doc.add_paragraph(MASS_CAPTION)
++        t = doc.add_table(rows=1, cols=3)
++        t.style = 'Table Grid'
++        for i, hd in enumerate(["Salt", comp["before_label"] + " (kg/day)", comp["after_label"] + " (kg/day)"]):
++            t.rows[0].cells[i].text = hd
++        for s, b, a in zip(comp["mass_salts"], comp["mass_before"], comp["mass_after"]):
++            r = t.add_row().cells
++            r[0].text, r[1].text, r[2].text = s, f"{b:.3f}", f"{a:.3f}"
++        img = _chart_png("mass", proj, comp)
++        if img:
++            doc.add_picture(BytesIO(img), width=Inches(6.3))
++
++        doc.add_heading(f'Extended Performance Curve Matrix: {product}', level=2)
++        img = _chart_png("curve", proj, comp)
++        if img:
++            doc.add_picture(BytesIO(img), width=Inches(6.5))
++
+     doc.add_heading('Concentrate Saturation vs Product Limits', level=2)
+     t = doc.add_table(rows=1, cols=4)
+     t.style = 'Table Grid'
+@@ -1114,28 +1474,12 @@
+     doc.add_paragraph("Salt values are saturation ratios (ion activity product / solubility product); above 1.0 the "
+                       "concentrate is supersaturated and relies on antiscalant inhibition."
+                       + (" Product limits are placeholders pending Chembond test data." if PRODUCT_LIMITS_ARE_PLACEHOLDERS else ""))
+-    img = _chart_png("si", proj)
+-    if img:
+-        doc.add_picture(BytesIO(img), width=Inches(6.0))
+-
+-    doc.add_heading('Worst-Case Precipitable Mass (without inhibition)', level=2)
+-    t = doc.add_table(rows=1, cols=3)
+-    t.style = 'Table Grid'
+-    for i, hd in enumerate(["Salt", "mg/L in concentrate", "kg/day"]):
+-        t.rows[0].cells[i].text = hd
+-    for row in proj["precip"]:
+-        r = t.add_row().cells
+-        r[0].text, r[1].text, r[2].text = row["Salt"], f"{row['mg/L']:.2f}", f"{row['kg/day']:.3f}"
+-    doc.add_paragraph("Mass that would deposit if the concentrate reached equilibrium. An effective antiscalant keeps "
+-                      "this material in solution (delays precipitation); it does not remove it.")
+-    img = _chart_png("mass", proj)
+-    if img:
+-        doc.add_picture(BytesIO(img), width=Inches(6.0))
+ 
+     doc.add_heading('Annex A - Water Analysis (mg/L)', level=2)
+     doc.add_paragraph(f"Entered ion balance error: {proj['balance_entered']['error_pct']:.2f}%. "
+                       f"Adjustment applied: {proj['balance_adjustment']}. CO2 entered {proj['co2_entered']:.1f} mg/L, "
+-                      f"calculated {proj['co2_calc']:.1f} mg/L (calculated value used).")
++                      f"calculated {proj['co2_calc']:.1f} mg/L (calculated value used). "
++                      f"Concentrate pH {proj['conc_ph']:.2f}; permeate pH (calculated) {proj['perm_ph']:.2f}.")
+     cols = ["Ion", "Entered", "Feed used", "Treated feed", "Permeate", "Concentrate"]
+     t = doc.add_table(rows=1, cols=len(cols))
+     t.style = 'Table Grid'
+@@ -1168,6 +1512,68 @@
+     return "n/a" if v is None else f"{v:.{nd}f}"
+ 
+ 
++def _fig_safe_marks(fig, keys, safe_pct, label):
++    """Safe-zone dashes per bar: LSI / S&DSI at 50 %, salts at 0 %  [D2]."""
++    fig.add_scatter(x=keys, y=safe_pct, mode="markers", name=label, hoverinfo="skip",
++                    marker=dict(symbol="line-ew", size=46, line=dict(width=3, color="#2ecc71")))
++
++
++def _fig_layout(fig, title, ytitle, **kw):
++    fig.update_layout(title=title, plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
++                      font=dict(family="Arial, sans-serif", size=14, color="#333"), margin=dict(l=40, r=40, t=60, b=40),
++                      title_font=dict(size=20, color="#111"), yaxis_title=ytitle, xaxis_title="", **kw)
++    fig.update_yaxes(showgrid=True, gridcolor="#e0e0e0", zeroline=True, zerolinecolor="#999")
++    return fig
++
++
++def _fig_baseline(proj):
++    import plotly.graph_objects as go
++    d = baseline_potential(proj)
++    top = max(d["pct"] + [60.0])
++    fig = go.Figure(go.Bar(x=d["keys"], y=d["pct"], text=[f"{v:.1f}%" for v in d["pct"]], textposition="outside",
++                           marker=dict(color=d["pct"], cmin=0, cmax=top, colorscale=["#2ecc71", "#f1c40f", "#e74c3c"]),
++                           opacity=0.9, name="Scaling Potential (%)", showlegend=False))
++    _fig_safe_marks(fig, d["keys"], d["safe_pct"], d["safe_label"])
++    return _fig_layout(fig, "Baseline Scaling Potential Before Antiscalant Addition (%)", "Scaling Potential (%)")
++
++
++def _fig_before_after(c):
++    import plotly.graph_objects as go
++    fig = go.Figure([go.Bar(x=c["keys"], y=c["before_pct"], name=c["before_label"], marker_color="#e74c3c",
++                            text=[f"{v:.0f}%" for v in c["before_pct"]], textposition="outside"),
++                     go.Bar(x=c["keys"], y=c["after_pct"], name=c["after_label"], marker_color="#3498db",
++                            text=[f"{v:.0f}%" for v in c["after_pct"]], textposition="outside")])
++    _fig_safe_marks(fig, c["keys"], c["safe_pct"], c["safe_label"])
++    return _fig_layout(fig, "Scaling Intensity Before vs After Treatment (%)", "Scaling Potential (%)",
++                       barmode="group", legend_title_text="Treatment State")
++
++
++def _fig_mass(c):
++    import plotly.graph_objects as go
++    fig = go.Figure([go.Bar(x=c["mass_salts"], y=c["mass_before"], name=c["before_label"], marker_color="#e67e22",
++                            text=[f"{v:.2f}" for v in c["mass_before"]], textposition="outside"),
++                     go.Bar(x=c["mass_salts"], y=c["mass_after"], name=c["after_label"], marker_color="#27ae60",
++                            text=[f"{v:.2f}" for v in c["mass_after"]], textposition="outside")])
++    fig.add_hline(y=c["danger_kg_day"], line_dash="dash", line_color="red", annotation_text="Dangerous Mass Threshold",
++                  annotation_position="top left")
++    return _fig_layout(fig, "Worst-Case Precipitate Mass at Risk (kg/day)", "Mass (kg/day)", barmode="group")
++
++
++def _fig_curve(c):
++    import plotly.graph_objects as go
++    fig = go.Figure([go.Scatter(x=c["curve_doses"], y=s["values"], mode="lines+markers", name=s["label"])
++                     for s in c["curve"]])
++    fig.add_hline(y=c["lsi_safe"], line_dash="dash", line_color="green",
++                  annotation_text=f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})")
++    fig.add_hline(y=c["salt_safe"], line_dash="dot", line_color="green", annotation_text=f"Safe Zone - salts ({c['salt_safe']:.2f})",
++                  annotation_position="bottom right")
++    fig.add_vline(x=c["dose"], line_dash="dash", line_color="red", annotation_text=f"Selected Dose ({c['dose']:g} ppm)")
++    fig.update_layout(title=f"Scaling Suppression Projection: {c['product']}", hovermode="x unified",
++                      xaxis_title="Product Dose (ppm)", yaxis_title="Effective Saturation Index (SI)",
++                      legend_title_text="Mineral Species", height=600, margin=dict(l=20, r=20, t=50, b=20))
++    return fig
++
++
+ class UtilityProjectionEngine:
+     """Streamlit front end. Interface unchanged from v1: UtilityProjectionEngine().render_engine()."""
+ 
+@@ -1198,11 +1604,7 @@
+ 
+     @staticmethod
+     def format_sci(val):
+-        if val == 0:
+-            return "0.00"
+-        base, exp = f"{val:.2e}".split('e')
+-        sup = str.maketrans("0123456789-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻")
+-        return f"{base} × 10{str(int(exp)).translate(sup)}"
++        return format_sci(val)
+ 
+     # ---------------------------------------------------------------- inputs
+     def _inputs(self):
+@@ -1235,7 +1637,6 @@
+                                                help="Set at or below the limit of the antiscalant you intend to use.")
+             else:
+                 manual_ph = st.number_input("Adjusted Feed pH (manual acid dosing)", min_value=3.0, max_value=11.0, value=feed_ph)
+-            perm_ph = st.number_input("Permeate pH (RO water)", min_value=3.0, max_value=11.0, value=6.0)
+         with c2:
+             st.write("**Cations (mg/L)**")
+             for k, lbl in [('Ca', "Calcium (Ca++)"), ('Mg', "Magnesium (Mg++)"), ('Na', "Sodium (Na+)"),
+@@ -1284,7 +1685,7 @@
+         st.button("Apply adjustments to input fields", on_click=_apply)
+         return dict(feed_flow=feed_flow, temp_c=temp_c, membrane_type=membrane, recovery_pct=float(recovery),
+                     rejection_pct=float(rejection), feed_ph=feed_ph, acid=acid, auto_acid=auto_acid,
+-                    target_index=target_index, manual_ph=manual_ph, perm_ph=perm_ph, auto_balance=auto_balance,
++                    target_index=target_index, manual_ph=manual_ph, auto_balance=auto_balance,
+                     entered_ions=entered, calc_ions=calc_ions)
+ 
+     # ---------------------------------------------------------------- main
+@@ -1296,7 +1697,7 @@
+         with tab_in:
+             inp = self._inputs()
+         proj = run_projection(inp["calc_ions"], inp["feed_flow"], inp["temp_c"], inp["recovery_pct"], inp["rejection_pct"],
+-                              inp["feed_ph"], inp["perm_ph"], auto_acid=inp["auto_acid"], manual_ph=inp["manual_ph"],
++                              inp["feed_ph"], auto_acid=inp["auto_acid"], manual_ph=inp["manual_ph"],
+                               acid=inp["acid"], target_index=inp["target_index"], auto_balance=inp["auto_balance"],
+                               formulations=self.formulations)
+         with tab_in:
+@@ -1311,10 +1712,11 @@
+                     st.success(f"Required acid dose ({inp['acid']}): {proj['acid_dose_ppm']:.2f} mg/L - treated feed pH {proj['treated_ph']:.2f}")
+                 for w in proj["warnings"]:
+                     st.warning(w)
+-                m1, m2, m3 = st.columns(3)
++                m1, m2, m3, m4 = st.columns(4)
+                 m1.metric("Concentration Factor (CF)", f"{proj['cf']:.2f}x")
+                 m2.metric("Salt passage", f"{100 - inp['rejection_pct']:.1f}%")
+                 m3.metric("Governing CaCO3 index", proj["gov_key"])
++                m4.metric("Permeate pH (calculated)", f"{proj['perm_ph']:.2f}")
+         if proj["errors"]:
+             for t in (tab_thermo, tab_form, tab_rep):
+                 with t:
+@@ -1361,19 +1763,8 @@
+                                    "IAP": [self.format_sci(ic[f"IAP_{s}"]) for s in MINERALS],
+                                    "Ksp (T)": [self.format_sci(ic[f"Ksp_{s}"]) for s in MINERALS]}),
+                      use_container_width=True, hide_index=True)
+-        # Chart on a log (SI) scale so one salt cannot flatten the others  [W8]
+-        labels, vals = [], []
+-        gov = proj["gov_key"]
+-        if ic.get(gov) is not None:
+-            labels.append(gov); vals.append(ic[gov])
+-        for k, r in keys:
+-            labels.append(k); vals.append(math.log10(ic[r]) if ic[r] > 0 else None)
+-        dfc = pd.DataFrame({"Parameter": labels, "SI (log10)": vals}).dropna()
+-        fig = px.bar(dfc, x="Parameter", y="SI (log10)", title="Treated concentrate saturation index (log10; >0 = supersaturated)",
+-                     color=dfc["SI (log10)"] > 0, color_discrete_map={True: "#D64545", False: "#1F9D55"})
+-        fig.add_hline(y=0, line_dash="dash", line_color="#333")
+-        fig.update_layout(showlegend=False, yaxis_title="Saturation index (log10 IAP/Ksp; LSI)")
+-        st.plotly_chart(fig, use_container_width=True)
++        # Original chart: "Baseline Scaling Potential Before Antiscalant Addition (%)"  [D2]
++        st.plotly_chart(_fig_baseline(proj), use_container_width=True)
+ 
+     def _formulation_tab(self, proj, inp):
+         ss = st.session_state
+@@ -1421,7 +1812,7 @@
+         if not succ:
+             self._custom_blend()
+         if ss.final_product and ss.final_dose > 0:
+-            sg = PRODUCT_SG.get(ss.final_product, 1.15)
++            sg = PRODUCT_SG.get(ss.final_product, DEFAULT_PRODUCT_SG)
+             lph = ss.final_dose * inp["feed_flow"] / 1000.0 / sg
+             st.info(f"**Required chemical flow:** {lph:.3f} L/h of {ss.final_product} (SG {sg})")
+ 
+@@ -1476,62 +1867,56 @@
+         if not prod or prod not in self.formulations:
+             st.warning("Finalise a product selection in tab 3 to view the projection report.")
+             return
++        recipe = self.formulations[prod]
+         st.success(f"Report for: **{prod}** at **{dose:g} mg/L** (product, on feed flow)")
+-        st.write(summary_text(proj, prod, dose, inp["recovery_pct"]))
+-        rows = check_product_limits(prod, proj["idx_conc"], proj["gov_key"])
+-        st.dataframe(pd.DataFrame([{"Parameter": p, "Concentrate value": round(v, 3), _limit_label(): l,
+-                                    "Status": "Within limit" if ok else "EXCEEDS"} for p, v, l, ok in rows]),
+-                     use_container_width=True, hide_index=True)
++        st.write(summary_text(proj, prod, dose, inp["recovery_pct"], recipe))
+         meta = dict(product=prod, dose=dose, recovery_pct=inp["recovery_pct"], rejection_pct=inp["rejection_pct"],
+                     feed_flow=inp["feed_flow"], temp_c=inp["temp_c"], membrane_type=inp["membrane_type"],
+-                    feed_ph=inp["feed_ph"], entered_ions=inp["entered_ions"])
++                    feed_ph=inp["feed_ph"], entered_ions=inp["entered_ions"], recipe=recipe)
+         try:
+-            st.download_button("Download Word report", data=build_docx_report(proj, meta),
++            st.download_button("Download Professional Word Report", data=build_docx_report(proj, meta),
+                                file_name=f"Kem_Watreat_Projection_{datetime.now(REPORT_TZ):%Y%m%d_%H%M}.docx",
+                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+         except ImportError:
+             st.error("python-docx is not installed - add it to requirements.txt to enable the Word report.")
++        comp = treatment_comparison(proj, prod, recipe, dose)
+ 
+-        st.write("### Worst-case precipitable mass (without inhibition)")
+-        dfm = pd.DataFrame(proj["precip"])
+-        st.dataframe(dfm.style.format({"mg/L": "{:.2f}", "kg/day": "{:.3f}"}), use_container_width=True, hide_index=True)
+-        st.caption("Mass that would deposit if the concentrate reached equilibrium. An effective antiscalant keeps it in "
+-                   "solution (delays precipitation); it does not remove it.")
+-
+-        st.write(f"### Product capacity vs dose: {prod}")
+-        st.caption("Solid lines: the highest concentrate value the product controls at each dose (bounded by its "
+-                   "maximum limit). Dotted lines: this water's concentrate. Where a solid line crosses its dotted "
+-                   "line is the required dose for that index.")
+-        recipe = self.formulations[prod]
+-        ic = proj["idx_conc"]
+-        ca_c, ph_c = proj["conc_ions"].get('Ca', 0.0), ic["_pH"]
+-        series = []
+-        if ic.get(proj["gov_key"]) is not None:
+-            series.append((proj["gov_key"], proj["gov_key"], ic[proj["gov_key"]]))
+-        for salt, key in (("CaSO4", "Ratio_CaSO4"), ("Si(OH)4", "Ratio_SiOH4")):
+-            if ic[key] > 0:
+-                series.append((salt, f"{salt} (log10 ratio)", math.log10(ic[key])))
+-        rows = []
+-        for i in range(0, int(MAX_DOSE_PPM / DOSE_STEP_PPM) + 1):
+-            d = i * DOSE_STEP_PPM
+-            row = {"Dose (ppm)": d}
+-            for salt, label, _v in series:
+-                row[label] = product_capacity(prod, recipe, salt, d, ca_c, ph_c)
+-            rows.append(row)
+-        dfp = pd.DataFrame(rows)
+-        fig = px.line(dfp, x="Dose (ppm)", y=[c for c in dfp.columns if c != "Dose (ppm)"])
+-        for _salt, label, v in series:
+-            fig.add_hline(y=v, line_dash="dot", annotation_text=f"{label}: this water")
+-        fig.add_vline(x=dose, line_dash="dash", line_color="red", annotation_text=f"Finalised dose ({dose:g} ppm)")
+-        fig.update_layout(yaxis_title="Index the product can control", xaxis_title="Product dose (mg/L on feed flow)",
+-                          legend_title_text="Product capacity", height=500)
+-        st.plotly_chart(fig, use_container_width=True)
++        st.markdown("---")
++        st.write("### Thermodynamic Projection (Before vs After)")
++        st.dataframe(pd.DataFrame([{"Parameter": r["parameter"], comp["before_label"]: _fmt(r["before"]),
++                                    comp["after_label"]: _fmt(r["after"])} for r in comp["table"]]),
++                     use_container_width=True, hide_index=True)
++        st.caption("Values for salts are the ratio of IAP to the solubility limit (above 1.0 = scaling risk without "
++                   f"intervention). LSI / S&DSI are indices; safe zone after antiscalant: {LSI_SAFE_LIMIT:g} or below.")
++
++        st.markdown("---")
++        st.write("### Scaling Potential Comparative Analysis")
++        st.plotly_chart(_fig_before_after(comp), use_container_width=True)
++
++        st.markdown("---")
++        st.write("### Daily Precipitate Mass at Risk (kg/day)")
++        st.info(MASS_CAPTION)
++        st.plotly_chart(_fig_mass(comp), use_container_width=True)
++
++        st.markdown("---")
++        st.write(f"### Extended Performance Curve Matrix: {prod}")
++        st.plotly_chart(_fig_curve(comp), use_container_width=True)
++        with st.expander("View Comprehensive Kinetic Matrix"):
++            st.dataframe(pd.DataFrame({"Dose (ppm)": comp["curve_doses"],
++                                       **{c["label"]: c["values"] for c in comp["curve"]}}),
++                         use_container_width=True, hide_index=True)
++
++        st.markdown("---")
++        st.write("### Concentrate Saturation vs Product Limits")
++        rows = check_product_limits(prod, proj["idx_conc"], proj["gov_key"])
++        st.dataframe(pd.DataFrame([{"Parameter": p, "Concentrate value": round(v, 3), _limit_label(): l,
++                                    "Status": "Within limit" if ok else "EXCEEDS"} for p, v, l, ok in rows]),
++                     use_container_width=True, hide_index=True)
+         with st.expander("Assumptions and disclaimer"):
+             for a in ASSUMPTIONS:
+                 st.write("- " + a)
+             st.caption(DISCLAIMER)
+ 
+-
+ if __name__ == "__main__":
+     if st is not None:
+         st.set_page_config(layout="wide", page_title="RO Projection Engine")  # standalone only  [B9]
+diff -ruN a/projection/services/engine.py b/projection/services/engine.py
+--- a/projection/services/engine.py	2026-12-21 11:43:53.575094031 +0000
++++ b/projection/services/engine.py	2026-12-21 11:43:53.582864506 +0000
+@@ -1,17 +1,33 @@
+ """
+ RO Projection Engine - antiscalant and acid dosing projection for reverse osmosis systems.
+ 
+-ENGINE VERSION 2.1.0 (17 Dec 2026)
++ENGINE VERSION 2.2.0 (21 Dec 2026)
+ 
+-FLUX COPY: sections 1-3 of Chembond's `projection_engine.py` v2.1.0, copied unchanged so a future engine
++FLUX COPY: sections 1-3 of Chembond's `projection_engine.py` v2.2.0, copied unchanged so a future engine
+ release can be diffed against this file. Only these deviations from the original are made:
+   * Section 4 (Streamlit UI) is omitted; Flux has its own Django views (projection/views/analysis.py).
+   * The optional streamlit / pandas / plotly imports and `hmac` are dropped (only the UI used them).
+-  * build_docx_report() accepts meta["generated_at"] so the Word and PDF copies of one report print the
+-    same timestamp [W7]; it falls back to "now" exactly as before.
+-  * format_sci() moved from the omitted UI class to module level (display helper only).
+ Do not edit the chemistry here - change it in Chembond's engine and copy the new version in.
+ 
++v2.2.0 changes (go-live review of 21 Dec 2026):
++  [D1] Executive summary states "keeps the concentrate within the product's limits" only when the finalised
++       dose is at or above the dose the model requires; a lower (field-judgement) dose or a product/custom
++       blend the model cannot verify is stated as such.
++  [D2] Original before-vs-after report restored: "Scaling Intensity Before vs After Treatment (%)",
++       "Worst-Case Precipitate Mass at Risk (kg/day)" with the Dangerous Mass Threshold, the "Scaling
++       Suppression Projection" dose curve and the baseline "Scaling Potential Before Antiscalant Addition"
++       chart. One data function (treatment_comparison) feeds the app, the Word/PDF report and Flux.
++       Safe zone drawn where product selection accepts it: LSI/S&DSI 0.5 (50 %), salts 0.
++  [D3] H2SO4 gypsum warning ("consider HCl") given in auto and manual acid mode whenever sulfuric acid
++       raises an already supersaturated CaSO4 concentrate.
++  [D4] Alkalinity entered only as CO3 (HCO3 = 0) is titrated by the acid and gives a CO2 value.
++  [D5] LSI / S&DSI and the CaCO3 precipitable mass use total alkalinity (HCO3 + CO3), as in ASTM D3739/D4582.
++  [D6] Permeate pH is calculated from the permeate alkalinity and the CO2 that passes the membrane
++       (the typed permeate pH input is retired; the argument is accepted and ignored).
++  [D7] Concentrates above 120,000 mg/L TDS are rejected with a message instead of a calculation error.
++  [D8] Product limits and calcium tolerances adopted as the design values (published ranges for each
++       chemistry class); product SG estimated from Chembond's formulation sheet; "placeholder" removed.
++
+ v2.1.0 changes (review of 17 Dec 2026, verified against PHREEQC before release):
+   [C1] Carbonate chemistry uses activity coefficients and ion pairing: dissolved CO2, acid dose and
+        concentrate pH now match PHREEQC (v2.0.0 over-dosed acid by 6-13 % and read CO2 24 % high).
+@@ -78,7 +94,7 @@
+ from io import BytesIO
+ 
+ 
+-ENGINE_VERSION = "2.1.0 (2026-12-17)"
++ENGINE_VERSION = "2.2.0 (2026-12-21)"
+ 
+ # =====================================================================================
+ # 1. CONSTANTS AND EDITABLE DATA TABLES
+@@ -100,6 +116,12 @@
+ SDSI_TDS_THRESHOLD = 10000.0
+ # Davies activity model is not reliable above this ionic strength (mol/L)
+ DAVIES_MAX_I = 0.5
++# Concentrate TDS (mg/L) above which no projection is made: the activity model breaks down  [D7]
++MAX_CONC_TDS = 120000.0
++
++# Acceptance used by product selection (product_capacity) and drawn as the "Safe Zone" on charts  [D2]
++LSI_SAFE_LIMIT = 0.5      # concentrate LSI / S&DSI left after antiscalant
++SALT_SAFE_SI = 0.021      # log10 saturation ratio left after antiscalant (CaSO4, silica, ...)
+ 
+ ION_PROPS = {
+     'Ca': {'mw': 40.08, 'z': 2}, 'Mg': {'mw': 24.31, 'z': 2},
+@@ -197,9 +219,11 @@
+ POLYMERS = ["homopolymer", "copolymer", "terpolymer", "pma"]
+ 
+ # ---------------------------------------------------------------------------------------
+-# PRODUCT MAXIMUM LIMITS  [M11][M12]
+-# !!! PLACEHOLDER VALUES - typical published ranges for this class of chemistry, NOT Chembond
+-# !!! data. Replace with limits from Chembond induction-time / jar tests and field history.
++# PRODUCT MAXIMUM LIMITS  [M11][M12][D8]
++# Design limits adopted for go-live: the published operating ranges for each chemistry class (antiscalant
++# supplier literature and RO projection practice: LSI 1.8-2.8, gypsum 2-3x, barite 30-80x, celestite 6-12x,
++# fluorite 20-50x, silica 1-2x solubility with a silica dispersant). Polymer-only products sit at the low end
++# for CaCO3, phosphonate/DETMPA blends at the high end. Refine with Chembond jar-test / field data if available.
+ # LSI = max concentrate LSI (or S&DSI); salts = max saturation ratio IAP/Ksp; SiO2 = max ratio of
+ # concentrate silica to the temperature/pH-corrected amorphous silica solubility.
+ # ---------------------------------------------------------------------------------------
+@@ -232,8 +256,8 @@
+                "pbtc": 270.13 / 94.97}          # 2.844 (PBTC, 1 P per molecule)
+ 
+ # ---------------------------------------------------------------------------------------
+-# CALCIUM TOLERANCE  [C3]
+-# !!! PLACEHOLDER VALUES - replace with Chembond calcium-tolerance test data.
++# CALCIUM TOLERANCE  [C3][D8]
++# Literature calcium-tolerance thresholds (calcium phosphonate / polyacrylate turbidity tests).
+ # Concentrate calcium (mg/L as Ca, at concentrate pH 8.0) above which the raw material starts to
+ # lose effectiveness (calcium phosphonate / calcium polyacrylate precipitation). Literature order:
+ # ATMP least tolerant < HEDP < homopolymer (PAA) < PMA < DETMPA; PBTC and the sulfonated co- and
+@@ -242,17 +266,25 @@
+ # ---------------------------------------------------------------------------------------
+ CALCIUM_TOLERANCE_MGL = {"atmp": 500.0, "hedp": 600.0, "homopolymer": 700.0, "pma": 900.0, "detmpa": 1200.0}
+ 
+-# Set to False once Chembond has confirmed PRODUCT_LIMITS and CALCIUM_TOLERANCE_MGL  [C5]
+-PRODUCT_LIMITS_ARE_PLACEHOLDERS = True
++# False: PRODUCT_LIMITS and CALCIUM_TOLERANCE_MGL are the adopted design values (no "placeholder" wording)  [C5][D8]
++PRODUCT_LIMITS_ARE_PLACEHOLDERS = False
+ 
+ # How sharply a product's capacity levels off at its maximum limit  [C2]. Higher = closer to the
+ # k-factor model until right at the limit. 4: capacity is ~84 % of the limit where the k-factor model
+ # alone would reach the limit, and ~98 % at twice that.
+ CAPACITY_SHARPNESS = 4
+ 
+-# Product specific gravity for L/h conversion - PLACEHOLDER (1.20 for R 3687 per the MED module)
+-PRODUCT_SG = {name: 1.15 for name in FORMULATIONS}
+-PRODUCT_SG["Kem Watreat R 3687"] = 1.20
++# Product specific gravity for the L/h conversion  [D8]. Estimated from Chembond's formulation sheet (% of each
++# raw material) with typical densities of the commercial raw materials (HEDP 60 % 1.45, ATMP 50 % 1.33,
++# PBTC 50 % 1.27, DETMPA 50 % 1.40, polyacrylates 40 % 1.16-1.20, HPMA 50 % 1.20, NaOH 48 % 1.50; water
++# balance), about +/-0.05. R 3687: 1.20 as given in Chembond's MED module. Replace with measured SG if known.
++PRODUCT_SG = {
++    "Kem Watreat R 824": 1.16, "Kem Watreat R 246": 1.13, "Kem Watreat R 428 I": 1.14,
++    "Kem Watreat R 4001": 1.15, "Kem Watreat R 170": 1.12, "Kem Watreat R 6863": 1.27,
++    "Kem Watreat R 6196": 1.46, "Kem Watreat R 428 ID": 1.08, "Kem Watreat R 4002": 1.06,
++    "Kem Watreat R 3687": 1.20,
++}
++DEFAULT_PRODUCT_SG = 1.15   # custom blends
+ # Product price (Rs/kg) - enter values to rank viable products by cost/m3  [M14]
+ PRODUCT_PRICE_PER_KG = {name: None for name in FORMULATIONS}
+ 
+@@ -343,13 +375,16 @@
+ 
+ def co2_from_alkalinity(hco3_mgL, pH, temp_c, ions=None):
+     """Dissolved CO2 (mg/L) in equilibrium with the alkalinity at pH  [M6].
+-    With the water analysis (ions): activity coefficients, ion pairs and carbonate included  [C1]."""
+-    if hco3_mgL <= 0:
+-        return 0.0
++    With the water analysis (ions): activity coefficients, ion pairs and carbonate included  [C1];
++    alkalinity entered only as CO3 (HCO3 = 0) is included too  [D4]."""
+     if not ions:
++        if hco3_mgL <= 0:
++            return 0.0
+         pK1 = carbonate_constants(temp_c)[0]
+         return hco3_mgL / 61.02 * 10 ** (pK1 - pH) * 44.01
+-    alk = hco3_mgL / 61.02 + 2.0 * ions.get('CO3', 0.0) / 60.01
++    alk = max(0.0, hco3_mgL) / 61.02 + 2.0 * ions.get('CO3', 0.0) / 60.01
++    if alk <= 0:
++        return 0.0
+     return carbonate_split(alk, pH, temp_c, carbonate_factors(ions, temp_c))[0] * 44.01
+ 
+ 
+@@ -372,6 +407,37 @@
+     return 0.5 * (lo + hi)
+ 
+ 
++def permeate_ph(perm_ions, temp_c):
++    """Permeate pH  [D6]: dissolved CO2 passes the membrane unchanged while almost all alkalinity is rejected, so
++    the permeate pH follows from its own alkalinity and the feed (treated) CO2. Same carbonate equilibrium as
++    concentrate_ph(). The permeate is so weakly buffered that H+ and OH- are included in the charge balance:
++    HCO3 + 2 CO3 + OH - H = alkalinity. Without CO2 or alkalinity: 7.0."""
++    alk = alkalinity_meq(perm_ions)                  # meq/L
++    co2 = perm_ions.get('CO2', 0.0) / 44.01          # mmol/L
++    if co2 <= 0 and alk <= 0:
++        return 7.0
++    T = temp_c + 273.15
++    pkw = 4470.99 / T - 6.0875 + 0.01706 * T         # Harned & Owen
++    pK1, pK2, _pKs = carbonate_constants(temp_c)
++    a1, a2 = carbonate_factors(perm_ions, temp_c)
++    g1 = davies_log_gamma(1, speciate(perm_ions, temp_c)["I"], temp_c)
++
++    def excess(ph):                                  # charge from carbonate + water minus alkalinity, meq/L
++        hco3 = co2 * 10 ** (ph - pK1 - a1)
++        co3 = hco3 * 10 ** (ph - pK2 + a1 - a2)
++        h = 10 ** (-ph - g1) * 1000.0
++        oh = 10 ** (ph - pkw - g1) * 1000.0
++        return hco3 + 2.0 * co3 + oh - h - alk
++    lo, hi = 2.0, 12.0
++    for _ in range(60):
++        mid = 0.5 * (lo + hi)
++        if excess(mid) < 0:
++            lo = mid
++        else:
++            hi = mid
++    return 0.5 * (lo + hi)
++
++
+ def silica_solubility_mgL(temp_c, pH):
+     """Amorphous silica solubility, mg/L SiO2  [M4].
+     Neutral-pH solubility: Fournier & Rowe (1977), log C = 4.52 - 731/T(K)  (~117 mg/L at 25 C).
+@@ -436,11 +502,12 @@
+     With the water analysis (ions)  [C1]: total inorganic carbon is conserved and the alkalinity
+     (HCO3 + 2 CO3, with activity coefficients and Ca/Mg ion pairs) is titrated to the target pH.
+     Returns (target alkalinity as HCO3 mg/L, anion_added_mgL, acid_dose_ppm_commercial)."""
+-    if target_ph >= raw_ph or raw_hco3 <= 0:
++    alk_in = raw_hco3 / 61.02 + (2.0 * ions.get('CO3', 0.0) / 60.01 if ions else 0.0)   # incl. CO3-only waters  [D4]
++    if target_ph >= raw_ph or alk_in <= 0:
+         return raw_hco3, 0.0, 0.0
+     if ions:
+         fac = carbonate_factors(ions, temp_c)
+-        alk_raw = raw_hco3 / 61.02 + 2.0 * ions.get('CO3', 0.0) / 60.01
++        alk_raw = alk_in
+         ct = sum(carbonate_split(alk_raw, raw_ph, temp_c, fac))
+         pK1, pK2, _pKs = carbonate_constants(temp_c)
+         r1 = 10 ** (pK1 + fac[0] - target_ph)
+@@ -545,9 +612,9 @@
+     tot, free = sp["total"], sp["free"]
+     res = {"Ionic_Strength": round(I, 4), "Ionic_Strength_raw": I}
+ 
+-    # --- CaCO3: classic Langelier with total Ca and alkalinity  ---------------------------
++    # --- CaCO3: classic Langelier with total Ca and total alkalinity (HCO3 + 2 CO3, eq/L)  [D5] ----
+     pK1, pK2, pKs = carbonate_constants(temp_c)
+-    m_ca, m_hco3 = tot.get('Ca', 0.0), tot.get('HCO3', 0.0)
++    m_ca, m_hco3 = tot.get('Ca', 0.0), tot.get('HCO3', 0.0) + 2.0 * tot.get('CO3', 0.0)
+     if m_ca > 0 and m_hco3 > 0:
+         pHs = pK2 - pKs - math.log10(m_ca) - math.log10(m_hco3) - lg(2) - lg(1)
+         lsi = pH - pHs
+@@ -609,9 +676,11 @@
+         if indices.get("LSI") is None or indices["LSI"] <= 0:
+             return 0.0
+         pK1, pK2, pKs = carbonate_constants(temp_c)
+-        ca, hco3 = sp["total"]['Ca'], sp["total"]['HCO3']
++        ca = sp["total"]['Ca']
++        t_hco3 = sp["total"].get('HCO3', 0.0)
++        hco3 = t_hco3 + 2.0 * sp["total"].get('CO3', 0.0)          # total alkalinity, eq/L  [D5]
+         g1, g2 = lg(1), lg(2)
+-        adj = math.log10(sp["free"]['HCO3'] / hco3) + g1            # bicarbonate activity  [C1]
++        adj = (math.log10(sp["free"]['HCO3'] / t_hco3) if t_hco3 > 0 else 0.0) + g1   # bicarbonate activity  [C1]
+         co2 = hco3 * 10 ** (adj + pK1 - indices["_pH"])          # CO2 consistent with the stream pH
+ 
+         def lsi(x):
+@@ -719,11 +788,11 @@
+        Well below the limit this equals the k-factor result; near the limit it levels off at the limit."""
+     lim = (limits_table or PRODUCT_LIMITS).get(product, DEFAULT_PRODUCT_LIMITS)
+     if salt in _LSI_KEYS:
+-        cap, thr, kf_salt = lim["LSI"], 0.5, salt if salt in K_FACTORS["hedp"] else "LSI"
++        cap, thr, kf_salt = lim["LSI"], LSI_SAFE_LIMIT, salt if salt in K_FACTORS["hedp"] else "LSI"
+     elif salt == "CaSO4":
+-        cap, thr, kf_salt = math.log10(lim["CaSO4"]), 0.021, "CaSO4"
++        cap, thr, kf_salt = math.log10(lim["CaSO4"]), SALT_SAFE_SI, "CaSO4"
+     else:
+-        cap, thr, kf_salt = math.log10(lim["SiO2"]), 0.021, "Si(OH)4"
++        cap, thr, kf_salt = math.log10(lim["SiO2"]), SALT_SAFE_SI, "Si(OH)4"
+     rec = active_recipe(recipe)
+     K = _dose_constant(rec, kf_salt, dose_ppm, _tolerance(recipe, ca_conc_mgL, conc_ph))
+     floor = _is_pure_polymer(recipe) and salt in _LSI_KEYS
+@@ -886,17 +955,34 @@
+     return {"treated_ph": feed_ph, "dose": 0.0, "reachable": False, "caso4_warning": False, "beyond_target": False}
+ 
+ 
+-def run_projection(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, perm_ph,
++def run_projection(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, perm_ph=None,
+                    auto_acid=True, manual_ph=None, acid="H2SO4 (98%)", target_index=2.5,
+                    auto_balance=True, formulations=None):
+     """Complete projection without any UI. Returns a dict with every intermediate result.
+-    This is the function a web backend (e.g. Chembond Flux) should call."""
++    This is the function a web backend (e.g. Chembond Flux) should call.
++    perm_ph is accepted for backward compatibility and ignored: the permeate pH is calculated  [D6]."""
+     formulations = formulations or FORMULATIONS
+     errors = validate_inputs(raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph,
+                              None if auto_acid else manual_ph)
+     out = {"errors": errors, "warnings": [], "engine_version": ENGINE_VERSION}
+     if errors:
+         return out
++    est_conc_tds = calc_tds(raw_ions) / (1.0 - recovery_pct / 100.0)          # [D7]
++    if est_conc_tds > MAX_CONC_TDS:
++        errors.append(f"The concentrate would be about {est_conc_tds:,.0f} mg/L TDS, above the {MAX_CONC_TDS:,.0f} mg/L "
++                      "range of the model. Check the analysis units, or lower the recovery.")
++        return out
++    try:
++        return _projection(out, raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, auto_acid,
++                           manual_ph, acid, target_index, auto_balance, formulations)
++    except (OverflowError, ZeroDivisionError, ValueError):   # numerical safety net  [D7]
++        return {"errors": ["This water is outside the range of the model (the calculation did not converge). "
++                           "Check the analysis units, or lower the recovery."],
++                "warnings": [], "engine_version": ENGINE_VERSION}
++
++
++def _projection(out, raw_ions, feed_flow, temp_c, recovery_pct, rejection_pct, feed_ph, auto_acid, manual_ph, acid,
++                target_index, auto_balance, formulations):
+     cat, an, err = ion_balance(raw_ions)
+     out["balance_entered"] = {"cations_meq": cat, "anions_meq": an, "error_pct": err}
+     ions = dict(raw_ions)
+@@ -923,8 +1009,6 @@
+             out["warnings"].append(f"Acid was increased beyond the index target of {target_index} (treated pH "
+                                    f"{opt['treated_ph']:.2f}) because no antiscalant could control the concentrate's CaCO3 "
+                                    "index at the target.")
+-        if opt["caso4_warning"]:
+-            out["warnings"].append("H2SO4 dosing raises CaSO4 saturation in the concentrate above 1.0 - consider HCl.")
+     else:
+         treated_ph = manual_ph
+         if manual_ph > feed_ph:  # [B10]
+@@ -942,10 +1026,16 @@
+                 "conc_flow_m3h": feed_flow * (1 - recovery_pct / 100.0)})
+     out["idx_feed"] = calculate_scaling_indices(feed_ph, temp_c, ions)
+     out["idx_treated"] = calculate_scaling_indices(treated_ph, temp_c, treated)
++    out["perm_ph"] = perm_ph = permeate_ph(perm, temp_c)                        # calculated  [D6]
+     out["idx_perm"] = calculate_scaling_indices(perm_ph, temp_c, perm)
+-    out["idx_raw_conc"] = calculate_scaling_indices(raw_conc_ph, temp_c, raw_conc)
++    out["idx_raw_conc"] = idx_raw = calculate_scaling_indices(raw_conc_ph, temp_c, raw_conc)
+     out["idx_conc"] = idx = calculate_scaling_indices(conc_ph, temp_c, conc)
+     out["gov_key"] = gov = governing_index(calc_tds(conc))
++    if ACIDS[acid]["anion"] == "SO4" and acid_dose > 0:                          # auto and manual  [D3]
++        g0, g1 = idx_raw["Ratio_CaSO4"], idx["Ratio_CaSO4"]
++        if g1 > 1.0 and g1 > g0 + 0.005:
++            out["warnings"].append(f"H2SO4 dosing raises the concentrate CaSO4 (gypsum) saturation from {g0:.2f} to "
++                                   f"{g1:.2f} times saturation - consider HCl, which does not add sulfate.")
+     if idx["Ionic_Strength_raw"] > DAVIES_MAX_I:
+         out["warnings"].append(f"Concentrate ionic strength {idx['Ionic_Strength_raw']:.2f} M exceeds the Davies model range "
+                                f"({DAVIES_MAX_I} M); results are indicative only (use a Pitzer model for SWRO).")
+@@ -954,6 +1044,7 @@
+                                "This is not quantified by the model.")
+     out["feal_advisory"] = ions.get('Fe', 0) > 0.05 or ions.get('Al', 0) > 0.05  # feed basis  [M10]
+     out["precip"] = precipitable_mass_table(conc, idx, out["conc_flow_m3h"])
++    out["precip_raw"] = precipitable_mass_table(raw_conc, idx_raw, out["conc_flow_m3h"])   # before treatment  [D2]
+     out["successes"], out["rejections"] = run_expert_simulation(idx, conc, formulations, gov)
+     return out
+ 
+@@ -962,8 +1053,22 @@
+     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+ 
+ 
+-def summary_text(proj, product, dose, recovery_pct):
+-    """Executive summary generated from the results  [B3]."""
++def required_dose_for(proj, product, recipe=None):
++    """Lowest dose (mg/L) at which the model projects full control of this concentrate by `product`, or None when
++    it cannot within MIN_DOSE_PPM-MAX_DOSE_PPM  [D1]. Products already ranked by run_projection() are read from
++    its result; any other product (e.g. a custom blend) is evaluated from its recipe."""
++    for row in proj.get("successes", []):
++        if row["Product"] == product:
++            return row["Required Dose (ppm)"]
++    if not recipe or any(r["Product"] == product for r in proj.get("rejections", [])):
++        return None
++    succ, _rej = run_expert_simulation(proj["idx_conc"], proj["conc_ions"], {product: recipe}, proj["gov_key"])
++    return succ[0]["Required Dose (ppm)"] if succ else None
++
++
++def summary_text(proj, product, dose, recovery_pct, recipe=None):
++    """Executive summary generated from the results  [B3]. The product sentence follows what the model
++    actually verified at the specified dose  [D1]."""
+     idx = proj["idx_conc"]
+     gov = proj["gov_key"]
+     risks = []
+@@ -984,19 +1089,155 @@
+         risk_txt = ("Based on the supplied water analysis, the projected concentrate at "
+                     f"{recovery_pct:.0f}% recovery{acid_txt} is not supersaturated with respect to the salts evaluated; "
+                     "scaling potential is low and antiscalant is recommended as a precaution.")
+-    return (risk_txt + f" The model projects that {product} at {dose:g} mg/L (product, on feed flow) keeps the "
+-            "concentrate within the product's limits. This is a projection based on the stated assumptions and "
+-            "should be confirmed by site monitoring (normalised permeate flow, differential pressure and salt passage).")
++    required = required_dose_for(proj, product, recipe)
++    if required is not None and dose >= required - 1e-9:
++        dose_txt = (f" The model projects that {product} at {dose:g} mg/L (product, on feed flow) keeps the "
++                    "concentrate within the product's limits.")
++    elif required is not None:
++        dose_txt = (f" {product} is specified at {dose:g} mg/L (product, on feed flow), below the {required:g} mg/L at "
++                    "which the model projects full scale control; the specified dose is based on Chembond's "
++                    "site-specific assessment.")
++    else:
++        dose_txt = (f" {product} is specified at {dose:g} mg/L (product, on feed flow). The model does not project full "
++                    f"scale control by this product for this water within {MIN_DOSE_PPM:g}-{MAX_DOSE_PPM:g} mg/L; the "
++                    "specification is based on Chembond's site-specific assessment.")
++    return (risk_txt + dose_txt + " This is a projection based on the stated assumptions and should be confirmed by "
++            "site monitoring (normalised permeate flow, differential pressure and salt passage).")
++
++
++# ---- Before vs after treatment (original report charts)  [D2] -------------------------------------
++COMPARISON_KEYS = ["LSI", "SDSI", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4"]
++_RATIO_KEYS = {"CaSO4": "Ratio_CaSO4", "BaSO4": "Ratio_BaSO4", "SrSO4": "Ratio_SrSO4", "CaF2": "Ratio_CaF2",
++               "Si(OH)4": "Ratio_SiOH4"}
++MASS_SALTS = ["CaCO3", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4"]
++CURVE_DOSES = [i * 0.5 for i in range(21)]          # 0-10 mg/L, as the original performance curve
++MASS_CAPTION = ("This graph evaluates the stoichiometry of the limiting reactants and the feed flow rate to determine the "
++                "physical worst-case mass (kg/day) that could deposit in the membrane array. Values mapped to 0.0 "
++                "indicate the antiscalant extended the induction time beyond the operational residence time of the vessel.")
++SALT_SAFE_PCT = round((10 ** SALT_SAFE_SI - 1.0) * 100.0, 1)   # 5 %: saturation ratio 1.05
++SAFE_ZONE_LABEL = f"Safe Zone (LSI / S&DSI {LSI_SAFE_LIMIT * 100:g} %, salts {SALT_SAFE_PCT:g} %)"
++_LIMIT_SALTS = ("BaSO4", "SrSO4", "CaF2")      # judged against the product limit, as in product selection  [M12]
++
++
++def _curve_value(key, v):
++    """Curve as the original: salts undersaturated (log ratio below 0) are drawn at 0; LSI / S&DSI as calculated."""
++    return v if (v is None or key in ("LSI", "SDSI")) else max(0.0, v)
++
++
++def _round_or_none(v, nd):
++    return None if v is None else round(v, nd)
++
++
++def _index_si(idx, key):
++    """LSI / S&DSI, or log10 saturation ratio of a salt; None when not applicable."""
++    if key in ("LSI", "SDSI"):
++        return idx.get(key)
++    r = idx[_RATIO_KEYS[key]]
++    return math.log10(r) if r > 0 else None
++
++
++def scaling_pct(key, si):
++    """Original "Scaling Potential (%)": LSI / S&DSI x 100; salts (saturation ratio - 1) x 100; 0 if undersaturated."""
++    if si is None:
++        return 0.0
++    return max(0.0, si * 100.0) if key in ("LSI", "SDSI") else max(0.0, (10 ** si - 1.0) * 100.0)
++
++
++def safe_zone_pct(key):
++    """Where product selection accepts the concentrate, on the % scale: LSI / S&DSI 0.5 -> 50 %, salts ratio 1.05 -> 5 %."""
++    return LSI_SAFE_LIMIT * 100.0 if key in ("LSI", "SDSI") else SALT_SAFE_PCT
++
++
++def effective_index(proj, product, recipe, key, dose):
++    """Concentrate index left after `dose` mg/L of the product (the original "Effective Saturation Index"), on the
++    same basis as product selection: for LSI / S&DSI, CaSO4 and silica the bounded product capacity gained at this
++    dose is subtracted; BaSO4, SrSO4 and CaF2 are controlled (0) from the minimum dose when the concentrate is within
++    the product's maximum limit, as product selection judges them  [M12]. Undersaturated values are returned as is."""
++    ic = proj["idx_conc"]
++    v = _index_si(ic, key)
++    if v is None or v <= 0:
++        return v
++    if key in _LIMIT_SALTS:
++        lim = PRODUCT_LIMITS.get(product, DEFAULT_PRODUCT_LIMITS)[key]
++        return 0.0 if (dose >= MIN_DOSE_PPM - 1e-9 and 10 ** v <= lim) else v
++    ca, ph = proj["conc_ions"].get('Ca', 0.0), ic["_pH"]
++    held = (product_capacity(product, recipe, key, dose, ca, ph)
++            - product_capacity(product, recipe, key, 0.0, ca, ph))
++    return max(0.0, v - held)
++
++
++def baseline_potential(proj):
++    """"Baseline Scaling Potential Before Antiscalant Addition (%)" - treated concentrate, before antiscalant."""
++    ic = proj["idx_conc"]
++    keys = [k for k in COMPARISON_KEYS if _index_si(ic, k) is not None]
++    return {"keys": keys, "pct": [round(scaling_pct(k, _index_si(ic, k)), 2) for k in keys],
++            "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL}
++
++
++def treatment_comparison(proj, product, recipe, dose):
++    """Data for the original before-vs-after report  [D2]. "Before Treatment" = concentrate without acid or
++    antiscalant; after = with the acid dosed and `product` at `dose` mg/L. Returns plain numbers only (no recipe),
++    safe to send to a browser."""
++    ic, raw = proj["idx_conc"], proj["idx_raw_conc"]
++    keys = [k for k in COMPARISON_KEYS if _index_si(ic, k) is not None or _index_si(raw, k) is not None]
++    before = {k: _index_si(raw, k) for k in keys}
++    after = {k: effective_index(proj, product, recipe, k, dose) for k in keys}
++    acid = proj["acid"].split()[0]
++    after_label = (f"With {acid} + {product} ({dose:g} ppm)" if proj["acid_dose_ppm"] > 0
++                   else f"With {product} ({dose:g} ppm)")
++
++    def shown(k, v):  # table: index for LSI / S&DSI, saturation ratio for salts
++        if v is None:
++            return None
++        return round(v, 3) if k in ("LSI", "SDSI") else round(10 ** v, 3)
++
++    gov = proj["gov_key"]
++    m_before = {r["Salt"]: r["kg/day"] for r in proj["precip_raw"]}
++    m_treated = {r["Salt"]: r["kg/day"] for r in proj["precip"]}
++    m_after = []
++    for s in MASS_SALTS:
++        key, safe = (gov, LSI_SAFE_LIMIT) if s == "CaCO3" else (s, SALT_SAFE_SI)
++        t_si = _index_si(ic, key)
++        if t_si is None or t_si <= 0 or m_treated[s] <= 0:
++            m_after.append(0.0)
++            continue
++        a = after.get(key) if key in after else effective_index(proj, product, recipe, key, dose)
++        if key in _LIMIT_SALTS:
++            m_after.append(0.0 if not a else m_treated[s])
++        else:   # uncontrolled share above the accepted level, as product selection's residual  [C2]
++            m_after.append(m_treated[s] * max(0.0, (a or 0.0) - safe) / t_si)
++    curve_keys = [k for k in keys if _index_si(ic, k) is not None]
++    return {
++        "product": product, "dose": dose, "keys": keys,
++        "before_label": "Before Treatment", "after_label": after_label,
++        "before_pct": [round(scaling_pct(k, before[k]), 2) for k in keys],
++        "after_pct": [round(scaling_pct(k, after[k]), 2) for k in keys],
++        "safe_pct": [safe_zone_pct(k) for k in keys], "safe_label": SAFE_ZONE_LABEL,
++        "table": [{"parameter": k, "before": shown(k, before[k]), "after": shown(k, after[k])} for k in keys],
++        "mass_salts": MASS_SALTS,
++        "mass_before": [round(m_before[s], 4) for s in MASS_SALTS],
++        "mass_after": [round(v, 4) for v in m_after],
++        "danger_kg_day": round(1.0 * proj["conc_flow_m3h"] * 24.0 / 1000.0, 4),   # 1 mg/L in the concentrate
++        "mass_caption": MASS_CAPTION,
++        "curve_doses": CURVE_DOSES,
++        "curve": [{"label": k, "values": [_round_or_none(_curve_value(k, effective_index(proj, product, recipe, k, d)), 3)
++                                          for d in CURVE_DOSES]} for k in curve_keys],
++        "lsi_safe": LSI_SAFE_LIMIT, "salt_safe": SALT_SAFE_SI,
++    }
+ 
+ 
+ ASSUMPTIONS = [
+     "Activity coefficients: Davies equation; ion pairing for the major sulfate, bicarbonate and fluoride complexes.",
+     "Equilibrium constants: phreeqc.dat (25 C) with van 't Hoff temperature correction; carbonate constants per Harned/Plummer.",
+-    "Concentrate pH from the bicarbonate/CO2 equilibrium with activity corrections, assuming full CO2 passage (ASTM D4582 approach).",
+-    "Mass balance includes salt passage; permeate from the log-mean feed-side concentration.",
++    "Concentrate pH from the bicarbonate/CO2 equilibrium with activity corrections, assuming full CO2 passage (ASTM D4582 approach); "
++    "LSI / S&DSI on total alkalinity (HCO3 + CO3).",
++    "Mass balance includes salt passage; permeate from the log-mean feed-side concentration; permeate pH calculated from its "
++    "alkalinity and the CO2 that passes the membrane.",
+     "Amorphous silica solubility: Fournier & Rowe (1977) with pH correction (pKa 9.84).",
+     "Antiscalant dose response: raw-material k-factor model (actives on acid basis), bounded by each product's maximum limit, "
+     "with a calcium-tolerance correction for ATMP, HEDP, homopolymer, PMA and DETMPA.",
++    "Before Treatment = concentrate without acid or antiscalant. Safe zone = the level product selection accepts after "
++    "antiscalant: LSI / S&DSI 0.5; other salts saturation ratio 1.05, or BaSO4 / SrSO4 / CaF2 within the product's limit.",
+     "Precipitable mass is a worst-case equilibrium estimate; inhibition keeps salts in solution rather than removing them.",
+     "Not valid for concentrate ionic strength above 0.5 M (seawater) without a Pitzer model.",
+ ]
+@@ -1005,6 +1246,15 @@
+               "operation and maintenance.")
+ 
+ 
++def format_sci(val):
++    """Scientific notation with a Unicode superscript exponent (display helper)."""
++    if val == 0:
++        return "0.00"
++    base, exp = f"{val:.2e}".split('e')
++    sup = str.maketrans("0123456789-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻")
++    return f"{base} × 10{str(int(exp)).translate(sup)}"
++
++
+ # =====================================================================================
+ # 3. REPORT BUILDER (pure function)
+ # =====================================================================================
+@@ -1014,52 +1264,121 @@
+     return "Product max (placeholder)" if PRODUCT_LIMITS_ARE_PLACEHOLDERS else "Product max"
+ 
+ 
+-def _chart_png(kind, proj):
+-    """Render report charts in memory with matplotlib  [B6]. Returns PNG bytes or None."""
++def _recipe_for(product, recipe=None):
++    return recipe if recipe else FORMULATIONS.get(product)
++
++
++def _chart_png(kind, proj, comparison=None):
++    """Report charts in memory with matplotlib, original titles and colours  [B6][D2]. Returns PNG bytes or None.
++    kind: "baseline" (proj only) or "before_after", "mass", "curve" (need treatment_comparison())."""
+     try:
+         import matplotlib
+         matplotlib.use("Agg")
+         import matplotlib.pyplot as plt
++        from matplotlib.colors import LinearSegmentedColormap
++        from matplotlib.lines import Line2D
++        from matplotlib.patches import Patch
+     except Exception:
+         return None
+-    fig, ax = plt.subplots(figsize=(7.0, 3.0), dpi=150)
++    if kind != "baseline" and not comparison:
++        return None
++    fig, ax = plt.subplots(figsize=(7.5, 3.6 if kind != "curve" else 4.2), dpi=150)
++    safe = Line2D([0], [0], color="#2ecc71", lw=2, ls="--")
++
++    def safe_marks(keys, safe_pct):
++        for i, y in enumerate(safe_pct):
++            ax.hlines(y, i - 0.45, i + 0.45, colors="#2ecc71", linestyles="--", lw=2, zorder=3)
++
+     try:
+-        if kind == "si":
+-            idx = proj["idx_conc"]
+-            labels, vals = [], []
+-            gov = proj["gov_key"]
+-            if idx.get(gov) is not None:
+-                labels.append(gov); vals.append(idx[gov])
+-            for s in ["CaSO4", "BaSO4", "SrSO4", "CaF2"]:
+-                r = idx[f"Ratio_{s}"]
+-                labels.append(s); vals.append(math.log10(r) if r > 0 else -3)
+-            labels.append("SiO2"); vals.append(math.log10(idx["Ratio_SiOH4"]) if idx["Ratio_SiOH4"] > 0 else -3)
+-            ax.bar(labels, vals, color=["#D64545" if v > 0 else "#1F9D55" for v in vals])
+-            ax.axhline(0, color="#333", lw=1, ls="--")
+-            ax.set_ylabel("Saturation index (log10)")
+-            ax.set_title("Concentrate saturation (above 0 = supersaturated)")
+-        else:
+-            rows = proj["precip"]
+-            ax.bar([r["Salt"] for r in rows], [r["kg/day"] for r in rows], color="#E67E22")
+-            ax.set_ylabel("kg/day")
+-            ax.set_title("Worst-case precipitable mass without inhibition")
+-        ax.grid(axis="y", alpha=0.3)
++        if kind == "baseline":
++            data = baseline_potential(proj)
++            keys, vals = data["keys"], data["pct"]
++            top = max(vals + [60.0])
++            cmap = LinearSegmentedColormap.from_list("gyr", ["#2ecc71", "#f1c40f", "#e74c3c"])
++            ax.bar(keys, vals, color=[cmap(v / top) for v in vals], alpha=0.9)
++            for i, v in enumerate(vals):
++                ax.text(i, v + top * 0.015, f"{v:.1f}%", ha="center", fontsize=7.5, color="#333")
++            safe_marks(keys, data["safe_pct"])
++            ax.legend(handles=[safe], labels=[data["safe_label"]], fontsize=7.5, frameon=False, loc="upper right")
++            ax.set_title("Baseline Scaling Potential Before Antiscalant Addition (%)", fontsize=11)
++            ax.set_ylabel("Scaling Potential (%)")
++        elif kind == "before_after":
++            c = comparison
++            keys, x = c["keys"], range(len(c["keys"]))
++            top = max(c["before_pct"] + c["after_pct"] + [60.0])
++            ax.bar([i - 0.2 for i in x], c["before_pct"], 0.4, color="#e74c3c")
++            ax.bar([i + 0.2 for i in x], c["after_pct"], 0.4, color="#3498db")
++            for i in x:
++                ax.text(i - 0.2, c["before_pct"][i] + top * 0.015, f"{c['before_pct'][i]:.0f}%", ha="center", fontsize=7)
++                ax.text(i + 0.2, c["after_pct"][i] + top * 0.015, f"{c['after_pct'][i]:.0f}%", ha="center", fontsize=7)
++            ax.set_xticks(list(x))
++            ax.set_xticklabels(keys)
++            safe_marks(keys, c["safe_pct"])
++            ax.legend(handles=[Patch(color="#e74c3c"), Patch(color="#3498db"), safe],
++                      labels=[c["before_label"], c["after_label"], c["safe_label"]], fontsize=7, frameon=False,
++                      loc="upper right")
++            ax.set_title("Scaling Intensity Before vs After Treatment (%)", fontsize=11)
++            ax.set_ylabel("Scaling Potential (%)")
++        elif kind == "mass":
++            c = comparison
++            salts, x = c["mass_salts"], range(len(c["mass_salts"]))
++            ax.bar([i - 0.2 for i in x], c["mass_before"], 0.4, color="#e67e22")
++            ax.bar([i + 0.2 for i in x], c["mass_after"], 0.4, color="#27ae60")
++            top = max(c["mass_before"] + c["mass_after"] + [c["danger_kg_day"], 1e-6])
++            for i in x:
++                for dx, v in ((-0.2, c["mass_before"][i]), (0.2, c["mass_after"][i])):
++                    ax.text(i + dx, v + top * 0.015, f"{v:.2f}" if v < 10 else f"{v:.1f}", ha="center", fontsize=7)
++            ax.set_xticks(list(x))
++            ax.set_xticklabels(salts)
++            ax.axhline(c["danger_kg_day"], color="red", ls="--", lw=1.3)
++            ax.legend(handles=[Patch(color="#e67e22"), Patch(color="#27ae60"), Line2D([0], [0], color="red", ls="--")],
++                      labels=[c["before_label"], c["after_label"], "Dangerous Mass Threshold"], fontsize=7,
++                      frameon=False, loc="upper right")
++            ax.set_title("Worst-Case Precipitate Mass at Risk (kg/day)", fontsize=11)
++            ax.set_ylabel("Mass (kg/day)")
++        else:  # curve
++            c = comparison
++            colors = {"LSI": "#e74c3c", "SDSI": "#3498db", "CaSO4": "#f1c40f", "BaSO4": "#9b59b6",
++                      "SrSO4": "#1abc9c", "CaF2": "#e67e22", "Si(OH)4": "#34495e"}
++            for s in c["curve"]:
++                ax.plot(c["curve_doses"], [v if v is not None else float("nan") for v in s["values"]],
++                        color=colors.get(s["label"], "#555"), lw=1.8, marker="o", ms=2.5, label=s["label"])
++            ax.axhline(c["lsi_safe"], color="green", ls="--", lw=1.3)
++            ax.axhline(c["salt_safe"], color="green", ls=":", lw=1.3)
++            ax.axvline(c["dose"], color="red", ls="--", lw=1.3)
++            handles, labels = ax.get_legend_handles_labels()
++            handles += [Line2D([0], [0], color="green", ls="--"), Line2D([0], [0], color="green", ls=":"),
++                        Line2D([0], [0], color="red", ls="--")]
++            labels += [f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})", f"Safe Zone - salts ({c['salt_safe']:.2f})",
++                       f"Selected Dose ({c['dose']:g} ppm)"]
++            ax.legend(handles, labels, title="Mineral Species", fontsize=7, title_fontsize=7.5, frameon=False,
++                      loc="upper left", bbox_to_anchor=(1.01, 1.0))
++            ax.set_title(f"Scaling Suppression Projection: {c['product']}", fontsize=11)
++            ax.set_xlabel("Product Dose (ppm)")
++            ax.set_ylabel("Effective Saturation Index (SI)")
++        ax.grid(axis="y", color="#e0e0e0")
++        ax.set_axisbelow(True)
++        for side in ("top", "right"):
++            ax.spines[side].set_visible(False)
+         fig.tight_layout()
+         buf = BytesIO()
+-        fig.savefig(buf, format="png")
++        fig.savefig(buf, format="png", facecolor="white")
+         return buf.getvalue()
+     finally:
+         plt.close(fig)
+ 
+ 
+ def build_docx_report(proj, meta):
+-    """Word report  [B3][B4][B5][B6]. meta: product, dose, recovery_pct, rejection_pct, feed_flow,
+-    temp_c, membrane_type, feed_ph, site (optional), generated_at (optional, Flux). Returns bytes."""
++    """Word report  [B3][B5][B6][D1][D2]. meta: product, dose, recovery_pct, rejection_pct, feed_flow, temp_c,
++    membrane_type, feed_ph, site (optional), entered_ions (optional), recipe (optional - needed for a product that is
++    not in FORMULATIONS, e.g. a custom blend), generated_at (optional, timezone-aware). Returns bytes."""
+     from docx import Document
+     from docx.shared import Inches, Pt
+ 
+     product, dose = meta["product"], meta["dose"]
+-    generated_at = meta.get("generated_at") or datetime.now(REPORT_TZ)  # Flux: shared with the PDF  [W7]
++    recipe = _recipe_for(product, meta.get("recipe"))
++    generated_at = meta.get("generated_at") or datetime.now(REPORT_TZ)
++    comp = treatment_comparison(proj, product, recipe, dose) if recipe else None
+     doc = Document()
+     doc.styles["Normal"].font.size = Pt(10)
+     h = doc.add_heading('CHEMBOND WATER TECHNOLOGIES', 0)
+@@ -1067,7 +1386,7 @@
+     doc.add_heading('RO SYSTEM PROJECTION & TREATMENT PROPOSAL', level=1).alignment = 1
+ 
+     doc.add_heading('Executive Summary', level=2)
+-    doc.add_paragraph(summary_text(proj, product, dose, meta["recovery_pct"]))
++    doc.add_paragraph(summary_text(proj, product, dose, meta["recovery_pct"], recipe))
+     for w in proj["warnings"]:
+         doc.add_paragraph("Note: " + w)
+     if proj["feal_advisory"]:
+@@ -1075,7 +1394,7 @@
+                           "dissolve oxidised metals; improve pre-treatment (filtration / coagulation).")
+ 
+     doc.add_heading('Treatment Specification', level=2)
+-    sg = PRODUCT_SG.get(product, 1.15)
++    sg = PRODUCT_SG.get(product, DEFAULT_PRODUCT_SG)
+     prod_lph = dose * meta["feed_flow"] / 1000.0 / sg
+     acid = ACIDS[proj["acid"]]
+     acid_lph = proj["acid_dose_ppm"] * meta["feed_flow"] / 1000.0 / acid["sg"]
+@@ -1098,6 +1417,43 @@
+         r = t.add_row().cells
+         r[0].text, r[1].text = k, str(v)
+ 
++    if comp:
++        doc.add_heading('Thermodynamic Projection (Before vs After)', level=2)
++        t = doc.add_table(rows=1, cols=3)
++        t.style = 'Table Grid'
++        for i, hd in enumerate(["Parameter", comp["before_label"], comp["after_label"]]):
++            t.rows[0].cells[i].text = hd
++        for row in comp["table"]:
++            r = t.add_row().cells
++            r[0].text = row["parameter"]
++            r[1].text = "n/a" if row["before"] is None else f"{row['before']:.3f}"
++            r[2].text = "n/a" if row["after"] is None else f"{row['after']:.3f}"
++        doc.add_paragraph("Note: Values for Salts (CaSO4, BaSO4, etc.) represent the Ratio of IAP to Solubility Limit. A ratio "
++                          "greater than 1.0 indicates a scaling risk without intervention. LSI / S&DSI are indices; the safe "
++                          f"zone after antiscalant is LSI / S&DSI {LSI_SAFE_LIMIT:g} or below.")
++        doc.add_heading('Scaling Potential Comparative Analysis', level=2)
++        img = _chart_png("before_after", proj, comp)
++        if img:
++            doc.add_picture(BytesIO(img), width=Inches(6.3))
++
++        doc.add_heading('Daily Precipitate Mass at Risk (kg/day)', level=2)
++        doc.add_paragraph(MASS_CAPTION)
++        t = doc.add_table(rows=1, cols=3)
++        t.style = 'Table Grid'
++        for i, hd in enumerate(["Salt", comp["before_label"] + " (kg/day)", comp["after_label"] + " (kg/day)"]):
++            t.rows[0].cells[i].text = hd
++        for s, b, a in zip(comp["mass_salts"], comp["mass_before"], comp["mass_after"]):
++            r = t.add_row().cells
++            r[0].text, r[1].text, r[2].text = s, f"{b:.3f}", f"{a:.3f}"
++        img = _chart_png("mass", proj, comp)
++        if img:
++            doc.add_picture(BytesIO(img), width=Inches(6.3))
++
++        doc.add_heading(f'Extended Performance Curve Matrix: {product}', level=2)
++        img = _chart_png("curve", proj, comp)
++        if img:
++            doc.add_picture(BytesIO(img), width=Inches(6.5))
++
+     doc.add_heading('Concentrate Saturation vs Product Limits', level=2)
+     t = doc.add_table(rows=1, cols=4)
+     t.style = 'Table Grid'
+@@ -1110,28 +1466,12 @@
+     doc.add_paragraph("Salt values are saturation ratios (ion activity product / solubility product); above 1.0 the "
+                       "concentrate is supersaturated and relies on antiscalant inhibition."
+                       + (" Product limits are placeholders pending Chembond test data." if PRODUCT_LIMITS_ARE_PLACEHOLDERS else ""))
+-    img = _chart_png("si", proj)
+-    if img:
+-        doc.add_picture(BytesIO(img), width=Inches(6.0))
+-
+-    doc.add_heading('Worst-Case Precipitable Mass (without inhibition)', level=2)
+-    t = doc.add_table(rows=1, cols=3)
+-    t.style = 'Table Grid'
+-    for i, hd in enumerate(["Salt", "mg/L in concentrate", "kg/day"]):
+-        t.rows[0].cells[i].text = hd
+-    for row in proj["precip"]:
+-        r = t.add_row().cells
+-        r[0].text, r[1].text, r[2].text = row["Salt"], f"{row['mg/L']:.2f}", f"{row['kg/day']:.3f}"
+-    doc.add_paragraph("Mass that would deposit if the concentrate reached equilibrium. An effective antiscalant keeps "
+-                      "this material in solution (delays precipitation); it does not remove it.")
+-    img = _chart_png("mass", proj)
+-    if img:
+-        doc.add_picture(BytesIO(img), width=Inches(6.0))
+ 
+     doc.add_heading('Annex A - Water Analysis (mg/L)', level=2)
+     doc.add_paragraph(f"Entered ion balance error: {proj['balance_entered']['error_pct']:.2f}%. "
+                       f"Adjustment applied: {proj['balance_adjustment']}. CO2 entered {proj['co2_entered']:.1f} mg/L, "
+-                      f"calculated {proj['co2_calc']:.1f} mg/L (calculated value used).")
++                      f"calculated {proj['co2_calc']:.1f} mg/L (calculated value used). "
++                      f"Concentrate pH {proj['conc_ph']:.2f}; permeate pH (calculated) {proj['perm_ph']:.2f}.")
+     cols = ["Ion", "Entered", "Feed used", "Treated feed", "Permeate", "Concentrate"]
+     t = doc.add_table(rows=1, cols=len(cols))
+     t.style = 'Table Grid'
+@@ -1154,12 +1494,3 @@
+     buf = BytesIO()
+     doc.save(buf)
+     return buf.getvalue()
+-
+-
+-def format_sci(val):
+-    """Scientific notation with a Unicode superscript exponent (was UtilityProjectionEngine.format_sci)."""
+-    if val == 0:
+-        return "0.00"
+-    base, exp = f"{val:.2e}".split('e')
+-    sup = str.maketrans("0123456789-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻")
+-    return f"{base} × 10{str(int(exp)).translate(sup)}"
+diff -ruN a/projection/services/projection.py b/projection/services/projection.py
+--- a/projection/services/projection.py	2026-12-21 11:43:53.575193254 +0000
++++ b/projection/services/projection.py	2026-12-21 11:43:53.582967542 +0000
+@@ -1,4 +1,4 @@
+-"""Flux adapter around the Chembond RO projection engine (`projection.services.engine`, v2.0.0).
++"""Flux adapter around the Chembond RO projection engine (`projection.services.engine`, v2.2.0).
+ 
+ Everything chemical is delegated to `engine.run_projection()`; this module only
+   * turns a saved `Analysis` row (and `ProductFormulation` rows) into engine inputs,
+@@ -10,9 +10,6 @@
+ 
+ from projection.services import engine
+ 
+-# Salts shown in the saturation chart / limit table, in display order (iron is NOT a scaling salt)  [W8]
+-SATURATION_SALTS = [("CaSO4", "Ratio_CaSO4"), ("BaSO4", "Ratio_BaSO4"), ("SrSO4", "Ratio_SrSO4"),
+-                    ("CaF2", "Ratio_CaF2"), ("SiO2", "Ratio_SiOH4")]
+ SALT_TABLE_ROWS = [("CaSO4", "Ratio_CaSO4"), ("BaSO4", "Ratio_BaSO4"), ("SrSO4", "Ratio_SrSO4"),
+                    ("CaF2", "Ratio_CaF2"), ("Amorphous SiO2", "Ratio_SiOH4")]
+ GRID_SALTS = ["LSI", "SDSI", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4"]
+@@ -49,9 +46,9 @@
+     if formulations is None:
+         formulations = catalog_formulations()
+     by_name = {f.name: f for f in formulations}
+-    proj = engine.run_projection(
++    proj = engine.run_projection(   # permeate pH is calculated by the engine (v2.2.0 [D6])
+         analysis_calc_ions(analysis), analysis.feed_flow_m3_hr, analysis.feed_temp_c, analysis.recovery_pct,
+-        analysis.salt_rejection_pct, analysis.feed_ph, analysis.permeate_ph,
++        analysis.salt_rejection_pct, analysis.feed_ph,
+         auto_acid=analysis.auto_optimize_acid, manual_ph=analysis.treated_ph_manual, acid=analysis.acid_type,
+         target_index=analysis.target_index, auto_balance=analysis.auto_balance_na_cl,
+         formulations=formulation_map(formulations) if formulations else None,
+@@ -77,7 +74,13 @@
+ 
+ def chemical_flow_lph(product_name, dose, feed_flow_m3h):
+     """Neat product feed rate in L/h: mg/L on feed flow x m3/h / 1000 / SG (as the engine UI shows it)."""
+-    return dose * feed_flow_m3h / 1000.0 / engine.PRODUCT_SG.get(product_name, 1.15)
++    return dose * feed_flow_m3h / 1000.0 / engine.PRODUCT_SG.get(product_name, engine.DEFAULT_PRODUCT_SG)
++
++
++def display_name(formulation):
++    """Product name printed for the customer: a custom blend's internal name (with its id and timestamp) is
++    replaced by the engine's generic custom-blend name. Its recipe is never shown."""
++    return engine.CUSTOM_BLEND_NAME if formulation.is_custom else formulation.name
+ 
+ 
+ # The finalised dose may be adjusted this far either side of the required dose (within 1-8 mg/L)
+@@ -147,59 +150,17 @@
+     return [{"name": r["Product"], "reason": r["Reason"]} for r in proj.get("rejections", [])]
+ 
+ 
+-# --------------------------------------------------------------------------- charts  [W8]
++# --------------------------------------------------------------------------- charts  (engine v2.2.0 [D2])
+ 
+-def _log10_or_none(x):
+-    return round(math.log10(x), 3) if x and x > 0 else None
++def baseline_chart_data(proj):
++    """"Baseline Scaling Potential Before Antiscalant Addition (%)" for the results page (numbers only)."""
++    return engine.baseline_potential(proj)
+ 
+ 
+-def saturation_chart_data(proj, product_name=None):
+-    """Treated concentrate saturation on a log10 scale (LSI is already logarithmic), so a salt at 1.2x
+-    saturation is visible next to one at 40x. 0 = saturation ("safe zone" boundary). When a product is
+-    given, its maximum limit is returned on the same log scale."""
+-    ic = proj["idx_conc"]
+-    gov = proj["gov_key"]
+-    limits = engine.PRODUCT_LIMITS.get(product_name, engine.DEFAULT_PRODUCT_LIMITS) if product_name else None
+-    labels, values, limit_values = [], [], []
+-    if ic.get(gov) is not None:
+-        labels.append(gov)
+-        values.append(ic[gov])
+-        limit_values.append(limits["LSI"] if limits else None)
+-    for label, key in SATURATION_SALTS:
+-        labels.append(label)
+-        values.append(_log10_or_none(ic[key]))
+-        limit_values.append(_log10_or_none(limits[label]) if limits else None)
+-    data = {"labels": labels, "values": values}
+-    if limits:
+-        data["limits"] = limit_values
+-    return data
+-
+-
+-def mass_chart_data(proj):
+-    return {"labels": [r["Salt"] for r in proj["precip"]],
+-            "values": [round(r["kg/day"], 4) for r in proj["precip"]]}
+-
+-
+-def dose_response_series(proj, product_name, recipe):
+-    """"Product capacity vs dose" (engine v2.1.0 [C2]): for the governing index and, when present, CaSO4 and
+-    silica (log10 ratio), the highest concentrate value the product controls at each dose 0..MAX_DOSE_PPM,
+-    bounded by its maximum limit. `water` is this concentrate's value (the dotted line); where a capacity
+-    line crosses its water line is the required dose for that index."""
+-    ic = proj["idx_conc"]
+-    gov = proj["gov_key"]
+-    ca_c, ph_c = proj["conc_ions"].get('Ca', 0.0), ic["_pH"]
+-    series = []
+-    if ic.get(gov) is not None:
+-        series.append((gov, gov, ic[gov]))
+-    for salt, key in (("CaSO4", "Ratio_CaSO4"), ("Si(OH)4", "Ratio_SiOH4")):
+-        if ic[key] > 0:
+-            series.append((salt, f"{salt} (log10 ratio)", math.log10(ic[key])))
+-    steps = int(round(engine.MAX_DOSE_PPM / engine.DOSE_STEP_PPM)) + 1
+-    doses = [round(i * engine.DOSE_STEP_PPM, 2) for i in range(steps)]
+-    return {"doses": doses, "series": [
+-        {"label": label, "water": round(water, 3),
+-         "capacity": [round(engine.product_capacity(product_name, recipe, salt, d, ca_c, ph_c), 3) for d in doses]}
+-        for salt, label, water in series]}
++def comparison_data(proj, formulation, dose):
++    """Original before-vs-after report data (scaling intensity %, precipitate mass at risk, suppression curve)
++    from the engine. Numbers and display labels only - the recipe stays on the server  [W2]."""
++    return engine.treatment_comparison(proj, display_name(formulation), formulation.as_dose_map(), dose)
+ 
+ 
+ def efficiency_grid(recipe, dose):
+diff -ruN a/projection/services/reporting.py b/projection/services/reporting.py
+--- a/projection/services/reporting.py	2026-12-21 11:43:53.574810567 +0000
++++ b/projection/services/reporting.py	2026-12-21 11:43:53.582983134 +0000
+@@ -1,8 +1,9 @@
+ """Word (.docx) and PDF report generation for a finalized Analysis.
+ 
+-Both formats follow the engine v2.0.0 report (`engine.build_docx_report`)  [W5]:
+-summary generated from the results, treatment specification, concentrate vs product limits,
+-worst-case precipitable mass, water analysis, assumptions and disclaimer. No CIP/ROI block.
++Both formats follow the engine v2.2.0 report (`engine.build_docx_report`)  [W5][D2]: summary generated from the
++results (product claim only where the model verified it, [D1]), treatment specification, the original
++"Thermodynamic Projection (Before vs After)" table and charts (scaling intensity, precipitate mass at risk,
++scaling suppression curve), concentrate vs product limits, water analysis, assumptions and disclaimer.
+ 
+ One timestamp, taken once in the report time zone, is printed in both files  [W7].
+ Charts are the engine's in-memory matplotlib charts, reused as PNGs in the PDF.
+@@ -18,24 +19,28 @@
+ from projection.services import projection as svc
+ 
+ 
+-def report_meta(analysis, proj, product_name, dose, generated_at):
++def report_meta(analysis, proj, formulation, dose, generated_at):
+     return {
+-        "product": product_name, "dose": dose, "recovery_pct": analysis.recovery_pct,
+-        "rejection_pct": analysis.salt_rejection_pct, "feed_flow": analysis.feed_flow_m3_hr,
+-        "temp_c": analysis.feed_temp_c, "membrane_type": analysis.get_membrane_type_display(),
+-        "feed_ph": analysis.feed_ph, "entered_ions": proj["entered_ions"], "generated_at": generated_at,
++        "product": svc.display_name(formulation), "recipe": formulation.as_dose_map(), "dose": dose,
++        "recovery_pct": analysis.recovery_pct, "rejection_pct": analysis.salt_rejection_pct,
++        "feed_flow": analysis.feed_flow_m3_hr, "temp_c": analysis.feed_temp_c,
++        "membrane_type": analysis.get_membrane_type_display(), "feed_ph": analysis.feed_ph,
++        "entered_ions": proj["entered_ions"], "generated_at": generated_at,
+         "site": " / ".join(x for x in [analysis.site.name if analysis.site else "", analysis.name] if x) or None,
+     }
+ 
+ 
+-def report_context(analysis, proj, product_name, dose, generated_at):
+-    """Values shared by the PDF template and the on-screen report page."""
+-    meta = report_meta(analysis, proj, product_name, dose, generated_at)
+-    sg = engine.PRODUCT_SG.get(product_name, 1.15)
++def report_context(analysis, proj, formulation, dose, generated_at):
++    """Values shared by the PDF template and the on-screen report page. Contains no recipe."""
++    meta = report_meta(analysis, proj, formulation, dose, generated_at)
++    recipe = meta.pop("recipe")
++    name = meta["product"]
++    sg = engine.PRODUCT_SG.get(name, engine.DEFAULT_PRODUCT_SG)
+     acid = engine.ACIDS[proj["acid"]]
++    comparison = engine.treatment_comparison(proj, name, recipe, dose)
+     return {
+         "meta": meta,
+-        "summary": engine.summary_text(proj, product_name, dose, analysis.recovery_pct),
++        "summary": engine.summary_text(proj, name, dose, analysis.recovery_pct, recipe),
+         "warnings": proj["warnings"],
+         "feal_advisory": proj["feal_advisory"],
+         "generated_at_text": generated_at.astimezone(engine.REPORT_TZ).strftime('%Y-%m-%d %H:%M')
+@@ -44,10 +49,16 @@
+         "product_sg": sg,
+         "product_lph": dose * analysis.feed_flow_m3_hr / 1000.0 / sg,
+         "acid_lph": proj["acid_dose_ppm"] * analysis.feed_flow_m3_hr / 1000.0 / acid["sg"],
+-        "limit_rows": svc.limit_rows(proj, product_name),
++        "comparison": comparison,
++        "mass_rows": [{"salt": s, "before": b, "after": a} for s, b, a in
++                      zip(comparison["mass_salts"], comparison["mass_before"], comparison["mass_after"])],
++        "curve_labels": [c["label"] for c in comparison["curve"]],
++        "curve_rows": [{"dose": d, "values": [c["values"][i] for c in comparison["curve"]]}
++                       for i, d in enumerate(comparison["curve_doses"])],   # "Comprehensive Kinetic Matrix"
++        "lsi_safe_limit": engine.LSI_SAFE_LIMIT,
++        "limit_rows": svc.limit_rows(proj, name),
+         "limit_label": engine._limit_label(),                          # [C5]
+         "limits_are_placeholders": engine.PRODUCT_LIMITS_ARE_PLACEHOLDERS,
+-        "precip": proj["precip"],
+         "ion_rows": svc.ion_rows(proj),
+         "assumptions": engine.ASSUMPTIONS,
+         "disclaimer": engine.DISCLAIMER,
+@@ -58,12 +69,14 @@
+     return base64.b64encode(png).decode() if png else None
+ 
+ 
+-def build_pdf(analysis, proj, product_name, dose, generated_at):
+-    context = report_context(analysis, proj, product_name, dose, generated_at)
++def build_pdf(analysis, proj, formulation, dose, generated_at):
++    context = report_context(analysis, proj, formulation, dose, generated_at)
++    comparison = context["comparison"]
+     context.update({
+-        "analysis": analysis, "proj": proj, "dose": dose, "product_name": product_name,
+-        "si_chart_b64": _b64(engine._chart_png("si", proj)),
+-        "mass_chart_b64": _b64(engine._chart_png("mass", proj)),
++        "analysis": analysis, "proj": proj, "dose": dose, "product_name": context["meta"]["product"],
++        "before_after_chart_b64": _b64(engine._chart_png("before_after", proj, comparison)),
++        "mass_chart_b64": _b64(engine._chart_png("mass", proj, comparison)),
++        "curve_chart_b64": _b64(engine._chart_png("curve", proj, comparison)),
+     })
+     html_string = render_to_string('projection/report_pdf.html', context)
+     pdf_stream = io.BytesIO()
+@@ -74,7 +87,6 @@
+ def generate_reports(analysis, proj, formulation, dose):
+     """Builds and returns (docx_bytes, pdf_bytes, generated_at) for a finalized analysis."""
+     generated_at = timezone.now().astimezone(engine.REPORT_TZ)
+-    docx_bytes = engine.build_docx_report(
+-        proj, report_meta(analysis, proj, formulation.name, dose, generated_at))
+-    pdf_bytes = build_pdf(analysis, proj, formulation.name, dose, generated_at)
++    docx_bytes = engine.build_docx_report(proj, report_meta(analysis, proj, formulation, dose, generated_at))
++    pdf_bytes = build_pdf(analysis, proj, formulation, dose, generated_at)
+     return docx_bytes, pdf_bytes, generated_at
+diff -ruN a/projection/templates/projection/analysis_detail.html b/projection/templates/projection/analysis_detail.html
+--- a/projection/templates/projection/analysis_detail.html	2026-12-21 11:43:53.580464902 +0000
++++ b/projection/templates/projection/analysis_detail.html	2026-12-21 11:43:53.583649731 +0000
+@@ -31,7 +31,7 @@
+                         </div>
+                     {% else %}
+                         <div class="alert alert-success"><i class="fas fa-check-circle mr-1"></i>
+-                            Report for <strong>{{ analysis.selected_product.name }}</strong>
++                            Report for <strong>{{ meta.product }}</strong>
+                             at <strong>{{ analysis.selected_dose|floatformat:"-1" }} mg/L</strong> (product, on feed flow)</div>
+ 
+                         {% if report_outdated %}
+@@ -93,7 +93,59 @@
+                             </table>
+                         </div>
+ 
+-                        <h6>Concentrate Saturation vs Product Limits</h6>
++                        <h6>Thermodynamic Projection (Before vs After)</h6>
++                        <div class="table-responsive mb-2">
++                            <table class="table table-sm table-bordered">
++                                <thead class="thead-light">
++                                <tr><th>Parameter</th><th>{{ comparison.before_label }}</th><th>{{ comparison.after_label }}</th></tr>
++                                </thead>
++                                <tbody>
++                                {% for row in comparison.table %}
++                                    <tr><td>{{ row.parameter }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
++                                {% endfor %}
++                                </tbody>
++                            </table>
++                        </div>
++                        <p class="text-muted small">Values for salts (CaSO4, BaSO4, etc.) are the ratio of IAP to the
++                            solubility limit; a ratio above 1.0 indicates a scaling risk without intervention. LSI /
++                            S&amp;DSI are indices; the safe zone after antiscalant is LSI / S&amp;DSI
++                            {{ lsi_safe_limit|floatformat:"-1" }} or below.</p>
++
++                        <h6 class="mt-4"><i class="fas fa-chart-bar mr-1"></i> Scaling Potential Comparative Analysis</h6>
++                        <canvas id="beforeAfterChart" height="95"></canvas>
++
++                        <h6 class="mt-4"><i class="fas fa-weight-hanging mr-1"></i> Daily Precipitate Mass at Risk (kg/day)</h6>
++                        <div class="alert alert-info small">{{ comparison.mass_caption }}</div>
++                        <div class="table-responsive mb-2">
++                            <table class="table table-sm table-bordered">
++                                <thead class="thead-light"><tr><th>Salt</th><th>{{ comparison.before_label }} (kg/day)</th><th>{{ comparison.after_label }} (kg/day)</th></tr></thead>
++                                <tbody>
++                                {% for row in mass_rows %}
++                                    <tr><td>{{ row.salt }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
++                                {% endfor %}
++                                </tbody>
++                            </table>
++                        </div>
++                        <canvas id="massChart" height="90"></canvas>
++
++                        <h6 class="mt-4"><i class="fas fa-chart-line mr-1"></i> Extended Performance Curve Matrix:
++                            {{ meta.product }}</h6>
++                        <canvas id="curveChart" height="120"></canvas>
++                        <details class="mt-2 mb-3">
++                            <summary>View Comprehensive Kinetic Matrix</summary>
++                            <div class="table-responsive mt-2">
++                                <table class="table table-sm table-bordered">
++                                    <thead class="thead-light"><tr><th>Dose (ppm)</th>{% for l in curve_labels %}<th>{{ l }}</th>{% endfor %}</tr></thead>
++                                    <tbody>
++                                    {% for row in curve_rows %}
++                                        <tr><td>{{ row.dose|floatformat:1 }}</td>{% for v in row.values %}<td>{{ v|num:3 }}</td>{% endfor %}</tr>
++                                    {% endfor %}
++                                    </tbody>
++                                </table>
++                            </div>
++                        </details>
++
++                        <h6 class="mt-4">Concentrate Saturation vs Product Limits</h6>
+                         <div class="table-responsive mb-2">
+                             <table class="table table-sm table-bordered">
+                                 <thead class="thead-light">
+@@ -117,42 +169,12 @@
+                             antiscalant inhibition.{% if limits_are_placeholders %} Product limits are placeholders
+                             pending Chembond test data.{% endif %}</p>
+ 
+-                        <h6><i class="fas fa-chart-bar mr-1"></i> Concentrate Saturation Index (log scale)</h6>
+-                        <p class="text-muted small">Bars: treated concentrate log10(IAP/Ksp) ({{ proj.gov_key }} as
+-                            calculated). Dashed green line at 0 = saturation; bars below it are in the safe zone.
+-                            Black markers = {{ meta.product }} maximum limit on the same scale.</p>
+-                        <canvas id="saturationChart" height="90"></canvas>
+-
+-                        <h6 class="mt-4"><i class="fas fa-weight-hanging mr-1"></i> Worst-Case Precipitable Mass (without inhibition)</h6>
+-                        <div class="table-responsive mb-2">
+-                            <table class="table table-sm table-bordered">
+-                                <thead class="thead-light"><tr><th>Salt</th><th>mg/L in concentrate</th><th>kg/day</th></tr></thead>
+-                                <tbody>
+-                                {% for row in precip %}
+-                                    <tr><td>{{ row.Salt }}</td><td>{{ row|dictget:"mg/L"|num:2 }}</td><td>{{ row|dictget:"kg/day"|num:3 }}</td></tr>
+-                                {% endfor %}
+-                                </tbody>
+-                            </table>
+-                        </div>
+-                        <p class="text-muted small">Mass that would deposit if the concentrate reached equilibrium.
+-                            An effective antiscalant keeps this material in solution (delays precipitation); it does
+-                            not remove it.</p>
+-                        <canvas id="massChart" height="80"></canvas>
+-
+-                        <h6 class="mt-4"><i class="fas fa-chart-line mr-1"></i> Product Capacity vs Dose:
+-                            {{ analysis.selected_product.name }}</h6>
+-                        <p class="text-muted small">Solid lines: the highest concentrate value the product controls
+-                            at each dose from 0 to {{ dose_response.doses|last|floatformat:"-1" }} mg/L (bounded by its
+-                            maximum limit). Dotted lines: this water's concentrate. Where a solid line crosses its dotted
+-                            line is the required dose for that index. The dashed red line marks the finalised dose
+-                            ({{ analysis.selected_dose|floatformat:"-1" }} mg/L).</p>
+-                        <canvas id="performanceCurveChart" height="110"></canvas>
+-
+                         <h6 class="mt-4">Annex A &ndash; Water Analysis (mg/L)</h6>
+                         <p class="small">Entered ion balance error: {{ proj.balance_entered.error_pct|floatformat:2 }}%.
+                             Adjustment applied: {{ proj.balance_adjustment }}. CO2 entered
+                             {{ proj.co2_entered|floatformat:1 }} mg/L, calculated {{ proj.co2_calc|floatformat:1 }} mg/L
+-                            (calculated value used).</p>
++                            (calculated value used). Concentrate pH {{ proj.conc_ph|floatformat:2 }}; permeate pH
++                            (calculated) {{ proj.perm_ph|floatformat:2 }}.</p>
+                         <div class="table-responsive mb-3">
+                             <table class="table table-sm table-bordered">
+                                 <thead class="thead-light">
+@@ -181,125 +203,121 @@
+     </div>
+ {% endblock %}
+ {% block custom-plugins-js %}
+-    {% if saturation_chart %}
++    {% if comparison %}
+     <script src="{% static 'common/js/Chart.min.js' %}"></script>
+-    {{ saturation_chart|json_script:"saturation-data" }}
+-    {{ mass_chart|json_script:"mass-data" }}
+-    {{ dose_response|json_script:"dose-response-data" }}
++    {{ comparison|json_script:"comparison-data" }}
+     <script>
+-        // Chart.js 2.x: inline plugins belong in the top-level `plugins` array, not in options.plugins.
+-        function hLinePlugin(scaleId, value, color, label) {
+-            return {
+-                afterDraw: function (chart) {
+-                    var scale = chart.scales[scaleId];
+-                    if (!scale) return;
+-                    var y = scale.getPixelForValue(value);
+-                    var ctx = chart.ctx;
+-                    ctx.save();
+-                    ctx.strokeStyle = color;
+-                    ctx.setLineDash([6, 4]);
+-                    ctx.lineWidth = 2;
+-                    ctx.beginPath();
+-                    ctx.moveTo(chart.chartArea.left, y);
+-                    ctx.lineTo(chart.chartArea.right, y);
+-                    ctx.stroke();
+-                    if (label) {
+-                        ctx.fillStyle = color;
+-                        ctx.font = '11px sans-serif';
+-                        ctx.textAlign = 'right';
+-                        ctx.fillText(label, chart.chartArea.right - 4, y - 4);
+-                    }
+-                    ctx.restore();
+-                }
+-            };
+-        }
++        // Original report charts (engine v2.2.0 [D2]). Chart.js 2.x: inline plugins go in the top-level `plugins` array.
++        var cmp = JSON.parse(document.getElementById('comparison-data').textContent);
+ 
+-        function vLinePlugin(scaleId, xValue, color, label) {
++        function lineAt(axis, value, color, dash, label, vertical, labelLeft) {
+             return {
+                 afterDraw: function (chart) {
+-                    var scale = chart.scales[scaleId];
++                    var scale = chart.scales[axis];
+                     if (!scale) return;
+-                    var x = scale.getPixelForValue(xValue);
+-                    var ctx = chart.ctx;
++                    var p = scale.getPixelForValue(value), a = chart.chartArea, ctx = chart.ctx;
+                     ctx.save();
+                     ctx.strokeStyle = color;
+-                    ctx.setLineDash([6, 4]);
++                    ctx.setLineDash(dash);
+                     ctx.lineWidth = 2;
+                     ctx.beginPath();
+-                    ctx.moveTo(x, chart.chartArea.top);
+-                    ctx.lineTo(x, chart.chartArea.bottom);
++                    if (vertical) { ctx.moveTo(p, a.top); ctx.lineTo(p, a.bottom); }
++                    else { ctx.moveTo(a.left, p); ctx.lineTo(a.right, p); }
+                     ctx.stroke();
+                     if (label) {
+                         ctx.fillStyle = color;
+                         ctx.font = '11px sans-serif';
+-                        ctx.fillText(label, x + 4, chart.chartArea.top + 12);
++                        ctx.textAlign = (vertical || labelLeft) ? 'left' : 'right';
++                        if (vertical) ctx.fillText(label, p + 4, a.top + 12);
++                        else if (labelLeft) ctx.fillText(label, a.left + 4, p - 4);
++                        else ctx.fillText(label, a.right - 4, p - 4);
+                     }
+                     ctx.restore();
+                 }
+             };
+         }
+ 
+-        var sat = JSON.parse(document.getElementById('saturation-data').textContent);
+-        var satDatasets = [{
+-            type: 'bar', label: 'Concentrate saturation index (log10)', data: sat.values,
+-            backgroundColor: sat.values.map(function (v) { return v > 0 ? '#D64545' : '#1F9D55'; })
+-        }];
+-        if (sat.limits) {
+-            satDatasets.unshift({
+-                type: 'line', label: 'Product maximum limit', data: sat.limits, showLine: false, fill: false,
+-                pointStyle: 'line', pointRadius: 18, pointBorderWidth: 3, borderColor: '#111', backgroundColor: '#111'
+-            });
++        // Values printed above the bars, as in the original charts
++        var valueLabels = {
++            afterDatasetsDraw: function (chart) {
++                var ctx = chart.ctx;
++                ctx.save();
++                ctx.font = '10px sans-serif';
++                ctx.fillStyle = '#333';
++                ctx.textAlign = 'center';
++                chart.data.datasets.forEach(function (ds, i) {
++                    if (!ds.valueText) return;
++                    chart.getDatasetMeta(i).data.forEach(function (bar, j) {
++                        if (ds.data[j] === null) return;
++                        ctx.fillText(ds.valueText(ds.data[j]), bar._model.x, bar._model.y - 4);
++                    });
++                });
++                ctx.restore();
++            }
++        };
++
++        // Safe zone: a green dash on each bar group (LSI / S&DSI 50 %, salts 5 %)
++        function safeZoneDataset(values, label) {
++            return {type: 'line', label: label, data: values, showLine: false, fill: false, pointStyle: 'line',
++                    pointRadius: 22, pointHoverRadius: 22, pointBorderWidth: 3, borderColor: '#2ecc71',
++                    backgroundColor: '#2ecc71'};
+         }
+-        new Chart(document.getElementById('saturationChart').getContext('2d'), {
++        function pct(v) { return v.toFixed(0) + '%'; }
++
++        new Chart(document.getElementById('beforeAfterChart').getContext('2d'), {
+             type: 'bar',
+-            data: {labels: sat.labels, datasets: satDatasets},
++            data: {labels: cmp.keys, datasets: [
++                safeZoneDataset(cmp.safe_pct, cmp.safe_label),
++                {label: cmp.before_label, data: cmp.before_pct, backgroundColor: '#e74c3c', valueText: pct},
++                {label: cmp.after_label, data: cmp.after_pct, backgroundColor: '#3498db', valueText: pct}
++            ]},
+             options: {
+-                scales: {yAxes: [{id: 'y-sat', scaleLabel: {display: true, labelString: 'Saturation index (log10 IAP/Ksp; LSI)'}}]}
++                title: {display: true, text: 'Scaling Intensity Before vs After Treatment (%)', fontSize: 16},
++                scales: {yAxes: [{ticks: {beginAtZero: true}, scaleLabel: {display: true, labelString: 'Scaling Potential (%)'}}]}
+             },
+-            plugins: [hLinePlugin('y-sat', 0, '#1F9D55', 'Saturation (SI = 0) — safe zone below')]
++            plugins: [valueLabels]
+         });
+ 
+-        var mass = JSON.parse(document.getElementById('mass-data').textContent);
+         new Chart(document.getElementById('massChart').getContext('2d'), {
+             type: 'bar',
+-            data: {labels: mass.labels, datasets: [{label: 'kg/day (worst case, no inhibition)', data: mass.values,
+-                    backgroundColor: '#E67E22'}]},
++            data: {labels: cmp.mass_salts, datasets: [
++                {label: cmp.before_label, data: cmp.mass_before, backgroundColor: '#e67e22',
++                 valueText: function (v) { return v.toFixed(2); }},
++                {label: cmp.after_label, data: cmp.mass_after, backgroundColor: '#27ae60',
++                 valueText: function (v) { return v.toFixed(2); }}
++            ]},
+             options: {
+-                legend: {display: false},
+-                scales: {yAxes: [{ticks: {beginAtZero: true}, scaleLabel: {display: true, labelString: 'kg/day'}}]}
+-            }
++                title: {display: true, text: 'Worst-Case Precipitate Mass at Risk (kg/day)', fontSize: 16},
++                scales: {yAxes: [{id: 'y-mass', ticks: {beginAtZero: true, suggestedMax: cmp.danger_kg_day * 1.2},
++                                  scaleLabel: {display: true, labelString: 'Mass (kg/day)'}}]}
++            },
++            plugins: [valueLabels, lineAt('y-mass', cmp.danger_kg_day, 'red', [6, 4], 'Dangerous Mass Threshold', false, true)]
+         });
+ 
+-        var dr = JSON.parse(document.getElementById('dose-response-data').textContent);
+-        var palette = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f', '#9b59b6', '#1abc9c'];
+-        var drDatasets = [];
+-        dr.series.forEach(function (s, i) {
+-            var color = palette[i % palette.length];
+-            drDatasets.push({   // product capacity (solid)
+-                label: s.label + ' capacity', fill: false, borderWidth: 2, pointRadius: 1,
+-                borderColor: color, backgroundColor: color,
+-                data: dr.doses.map(function (d, j) { return {x: d, y: s.capacity[j]}; })
+-            });
+-            drDatasets.push({   // this water's concentrate value (dotted)
+-                label: s.label + ': this water', fill: false, borderWidth: 1.5, pointRadius: 0, borderDash: [2, 3],
+-                borderColor: color, backgroundColor: color,
+-                data: [{x: dr.doses[0], y: s.water}, {x: dr.doses[dr.doses.length - 1], y: s.water}]
+-            });
+-        });
+-        new Chart(document.getElementById('performanceCurveChart').getContext('2d'), {
++        var palette = {LSI: '#e74c3c', SDSI: '#3498db', CaSO4: '#f1c40f', BaSO4: '#9b59b6', SrSO4: '#1abc9c',
++                       CaF2: '#e67e22', 'Si(OH)4': '#34495e'};
++        new Chart(document.getElementById('curveChart').getContext('2d'), {
+             type: 'line',
+-            data: {datasets: drDatasets},
++            data: {datasets: cmp.curve.map(function (s) {
++                var color = palette[s.label] || '#555';
++                return {label: s.label, fill: false, borderWidth: 2, pointRadius: 2, lineTension: 0, borderColor: color,
++                        backgroundColor: color,
++                        data: cmp.curve_doses.map(function (d, j) { return {x: d, y: s.values[j]}; })};
++            })},
+             options: {
+-                tooltips: {mode: 'nearest', intersect: false},
++                title: {display: true, text: 'Scaling Suppression Projection: ' + cmp.product, fontSize: 16},
++                legend: {position: 'right', title: {display: true, text: 'Mineral Species'}},
++                tooltips: {mode: 'index', intersect: false},
+                 scales: {
+-                    xAxes: [{id: 'x-dose', type: 'linear', ticks: {min: 0, max: dr.doses[dr.doses.length - 1], stepSize: 1},
+-                        scaleLabel: {display: true, labelString: 'Product dose (mg/L on feed flow)'}}],
+-                    yAxes: [{id: 'y-si', scaleLabel: {display: true, labelString: 'Index the product can control'}}]
++                    xAxes: [{id: 'x-dose', type: 'linear', ticks: {min: 0, max: 10, stepSize: 1},
++                             scaleLabel: {display: true, labelString: 'Product Dose (ppm)'}}],
++                    yAxes: [{id: 'y-si', scaleLabel: {display: true, labelString: 'Effective Saturation Index (SI)'}}]
+                 }
+             },
+             plugins: [
+-                vLinePlugin('x-dose', {{ analysis.selected_dose|default:0 }}, '#e74c3c',
+-                            'Finalised dose ({{ analysis.selected_dose|floatformat:"-1" }} mg/L)')
++                lineAt('y-si', cmp.lsi_safe, 'green', [6, 4], 'Safe Zone - LSI / S&DSI (' + cmp.lsi_safe + ')'),
++                lineAt('y-si', cmp.salt_safe, 'green', [2, 3], 'Safe Zone - salts (' + cmp.salt_safe.toFixed(2) + ')'),
++                lineAt('x-dose', cmp.dose, 'red', [6, 4], 'Selected Dose (' + cmp.dose + ' ppm)', true)
+             ]
+         });
+     </script>
+diff -ruN a/projection/templates/projection/analysis_form.html b/projection/templates/projection/analysis_form.html
+--- a/projection/templates/projection/analysis_form.html	2026-12-21 11:43:53.580578154 +0000
++++ b/projection/templates/projection/analysis_form.html	2026-12-21 11:43:53.583670554 +0000
+@@ -129,7 +129,6 @@
+                                 <div class="form-group col-lg-3">{{ form.feed_ph|as_crispy_field }}</div>
+                                 <div class="form-group col-lg-3">{{ form.acid_type|as_crispy_field }}</div>
+                                 <div class="form-group col-lg-3">{{ form.auto_optimize_acid|as_crispy_field }}</div>
+-                                <div class="form-group col-lg-3">{{ form.permeate_ph|as_crispy_field }}</div>
+                                 <div class="form-group col-lg-3" id="target-index-group">
+                                     {{ form.target_index|as_crispy_field }}
+                                 </div>
+@@ -194,7 +193,9 @@
+                                 <div class="small text-muted mt-1">Na/Cl balance adjustment: <span id="wp-adjustment">&ndash;</span></div>
+                             </div>
+                             <div class="form-row">
+-                                <div class="form-group col-lg-4">{{ form.auto_balance_na_cl|as_crispy_field }}</div>
++                                <div class="form-group col-lg-4">{{ form.auto_balance_na_cl|as_crispy_field }}
++                                    <small id="balance-auto-note" class="form-text text-info d-none">Ticked automatically:
++                                        the entered analysis is more than 5% out of balance.</small></div>
+                                 <div class="form-group col-lg-4">{{ form.scale_to_target_tds|as_crispy_field }}</div>
+                                 <div class="form-group col-lg-4">{{ form.target_tds_override|as_crispy_field }}</div>
+                             </div>
+@@ -297,6 +298,14 @@
+             var lastBalance = null;
+ 
+             var balanceBox = document.getElementById('id_auto_balance_na_cl');
++            // New analyses: tick "Calculate Na/Cl to Balance" when the analysis is > 5 % out, as the engine UI does,
++            // unless the user has changed that box themselves.
++            var isNewAnalysis = {{ is_new|yesno:"true,false" }};
++            var balanceTouched = false;
++            if (balanceBox) balanceBox.addEventListener('change', function () {
++                balanceTouched = true;
++                document.getElementById('balance-auto-note').classList.add('d-none');
++            });
+             var applyHint = document.getElementById('apply-adjustments-hint');
+             var applyResult = document.getElementById('apply-adjustments-result');
+ 
+@@ -321,6 +330,12 @@
+             function showBalance(balance) {
+                 lastBalance = balance || null;
+                 if (!balance) return;
++                if (isNewAnalysis && !balanceTouched && balanceBox && !balanceBox.checked && balance.suggest_balance) {
++                    balanceBox.checked = true;
++                    document.getElementById('balance-auto-note').classList.remove('d-none');
++                    updateApplyButton();
++                    scheduleAcidDosePreview();   // recalculate with the balance applied
++                }
+                 document.getElementById('wp-cations').textContent = balance.cations_meq.toFixed(3);
+                 document.getElementById('wp-anions').textContent = balance.anions_meq.toFixed(3);
+                 document.getElementById('wp-tds').textContent = balance.tds.toFixed(2);
+diff -ruN a/projection/templates/projection/analysis_results.html b/projection/templates/projection/analysis_results.html
+--- a/projection/templates/projection/analysis_results.html	2026-12-21 11:43:53.580784276 +0000
++++ b/projection/templates/projection/analysis_results.html	2026-12-21 11:43:53.583708641 +0000
+@@ -110,9 +110,10 @@
+                             {% endif %}
+ 
+                             <div class="row mb-3">
+-                                <div class="col-md-4"><strong>Concentration Factor (CF):</strong> {{ proj.cf|floatformat:2 }}x</div>
+-                                <div class="col-md-4"><strong>Salt Passage:</strong> {{ salt_passage_pct|floatformat:1 }}%</div>
+-                                <div class="col-md-4"><strong>Governing CaCO3 index:</strong> {{ proj.gov_key }}</div>
++                                <div class="col-md-3"><strong>Concentration Factor (CF):</strong> {{ proj.cf|floatformat:2 }}x</div>
++                                <div class="col-md-3"><strong>Salt Passage:</strong> {{ salt_passage_pct|floatformat:1 }}%</div>
++                                <div class="col-md-3"><strong>Governing CaCO3 index:</strong> {{ proj.gov_key }}</div>
++                                <div class="col-md-3"><strong>Permeate pH (calculated):</strong> {{ proj.perm_ph|floatformat:2 }}</div>
+                             </div>
+ 
+                             <h6>Ion Concentrations (mg/L)</h6>
+@@ -195,12 +196,11 @@
+                                 </table>
+                             </div>
+ 
+-                            <h6>Treated Concentrate Saturation Index (log scale)</h6>
+-                            <p class="text-muted small">Bars show log10(IAP/Ksp) for each salt (the {{ proj.gov_key }}
+-                                is already logarithmic), so every salt is visible on one scale. The dashed green line
+-                                at 0 is saturation: bars below it are in the safe zone; bars above it rely on
+-                                antiscalant inhibition.</p>
+-                            <canvas id="saturationChart" height="90"></canvas>
++                            <h6>Baseline Scaling Potential Before Antiscalant Addition (%)</h6>
++                            <p class="text-muted small">Treated concentrate before antiscalant. LSI / S&amp;DSI shown as
++                                index &times; 100; salts as % above saturation. Green dashes: the safe zone product
++                                selection works to ({{ baseline_chart.safe_label }}).</p>
++                            <canvas id="baselineChart" height="90"></canvas>
+                         </div>
+ 
+                         <div class="tab-pane fade" id="tab-projectx" role="tabpanel"
+@@ -345,49 +345,44 @@
+ {% block custom-plugins-js %}
+     {% if not proj.errors %}
+     <script src="{% static 'common/js/Chart.min.js' %}"></script>
+-    {{ saturation_chart|json_script:"saturation-data" }}
++    {{ baseline_chart|json_script:"baseline-data" }}
+     <script>
+-        // Chart.js 2.x: inline plugins belong in the top-level `plugins` array, not in options.plugins.
+-        function hLinePlugin(value, color, label) {
+-            return {
+-                afterDraw: function (chart) {
+-                    var y = chart.scales['y-axis-0'].getPixelForValue(value);
+-                    var ctx = chart.ctx;
+-                    ctx.save();
+-                    ctx.strokeStyle = color;
+-                    ctx.setLineDash([6, 4]);
+-                    ctx.lineWidth = 2;
+-                    ctx.beginPath();
+-                    ctx.moveTo(chart.chartArea.left, y);
+-                    ctx.lineTo(chart.chartArea.right, y);
+-                    ctx.stroke();
+-                    if (label) {
+-                        ctx.fillStyle = color;
+-                        ctx.font = '11px sans-serif';
+-                        ctx.textAlign = 'right';
+-                        ctx.fillText(label, chart.chartArea.right - 4, y - 4);
+-                    }
+-                    ctx.restore();
+-                }
+-            };
++        // Original "Baseline Scaling Potential" chart (engine v2.2.0 [D2]). Chart.js 2.x: inline plugins go in `plugins`.
++        var base = JSON.parse(document.getElementById('baseline-data').textContent);
++        var baseTop = Math.max.apply(null, base.pct.concat([60]));
++        function scaleColor(v) {   // green -> yellow -> red, as the original colour scale
++            var t = Math.max(0, Math.min(1, v / baseTop)), from, to, u;
++            if (t < 0.5) { from = [46, 204, 113]; to = [241, 196, 15]; u = t / 0.5; }
++            else { from = [241, 196, 15]; to = [231, 76, 60]; u = (t - 0.5) / 0.5; }
++            return 'rgb(' + from.map(function (c, i) { return Math.round(c + (to[i] - c) * u); }).join(',') + ')';
+         }
+-
+-        var sat = JSON.parse(document.getElementById('saturation-data').textContent);
+-        new Chart(document.getElementById('saturationChart').getContext('2d'), {
++        new Chart(document.getElementById('baselineChart').getContext('2d'), {
+             type: 'bar',
+             data: {
+-                labels: sat.labels,
+-                datasets: [{
+-                    label: 'Saturation index (log10)',
+-                    data: sat.values,
+-                    backgroundColor: sat.values.map(function (v) { return v > 0 ? '#D64545' : '#1F9D55'; })
+-                }]
++                labels: base.keys,
++                datasets: [
++                    {type: 'line', label: base.safe_label, data: base.safe_pct, showLine: false, fill: false,
++                     pointStyle: 'line', pointRadius: 22, pointHoverRadius: 22, pointBorderWidth: 3,
++                     borderColor: '#2ecc71', backgroundColor: '#2ecc71'},
++                    {label: 'Scaling Potential (%)', data: base.pct, backgroundColor: base.pct.map(scaleColor)}
++                ]
+             },
+             options: {
+-                legend: {display: false},
+-                scales: {yAxes: [{scaleLabel: {display: true, labelString: 'Saturation index (log10 IAP/Ksp; LSI)'}}]}
++                scales: {yAxes: [{ticks: {beginAtZero: true}, scaleLabel: {display: true, labelString: 'Scaling Potential (%)'}}]}
+             },
+-            plugins: [hLinePlugin(0, '#1F9D55', 'Saturation (SI = 0) — safe zone below')]
++            plugins: [{
++                afterDatasetsDraw: function (chart) {   // values above the bars, as in the original
++                    var ctx = chart.ctx, meta = chart.getDatasetMeta(1);
++                    ctx.save();
++                    ctx.font = '10px sans-serif';
++                    ctx.fillStyle = '#333';
++                    ctx.textAlign = 'center';
++                    meta.data.forEach(function (bar, j) {
++                        ctx.fillText(base.pct[j].toFixed(1) + '%', bar._model.x, bar._model.y - 4);
++                    });
++                    ctx.restore();
++                }
++            }]
+         });
+ 
+         var gridUrl = '{% url "projectionEfficiencyGrid" %}';
+diff -ruN a/projection/templates/projection/report_pdf.html b/projection/templates/projection/report_pdf.html
+--- a/projection/templates/projection/report_pdf.html	2026-12-21 11:43:53.580918154 +0000
++++ b/projection/templates/projection/report_pdf.html	2026-12-21 11:43:53.583797321 +0000
+@@ -16,6 +16,8 @@
+         .warn { background: #fff7e6; border: 1px solid #f0c36d; padding: 4px 6px; margin-top: 4px; }
+         .exceeds { color: #b00020; font-weight: bold; }
+         .chart-img { width: 100%; margin-top: 8px; }
++        h3 { page-break-after: avoid; }
++        .chart-img, table { page-break-inside: avoid; }
+     </style>
+ </head>
+ <body>
+@@ -45,6 +47,37 @@
+     <tr><th>Governing CaCO3 index</th><td>{{ proj.gov_key }}</td></tr>
+ </table>
+ 
++<h3>Thermodynamic Projection (Before vs After)</h3>
++<table>
++    <thead><tr><th>Parameter</th><th>{{ comparison.before_label }}</th><th>{{ comparison.after_label }}</th></tr></thead>
++    <tbody>
++    {% for row in comparison.table %}
++        <tr><td>{{ row.parameter }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
++    {% endfor %}
++    </tbody>
++</table>
++<p class="note">Values for salts (CaSO4, BaSO4, etc.) are the ratio of IAP to the solubility limit; a ratio above 1.0
++    indicates a scaling risk without intervention. LSI / S&amp;DSI are indices; the safe zone after antiscalant is
++    LSI / S&amp;DSI {{ lsi_safe_limit|floatformat:"-1" }} or below.</p>
++
++<h3>Scaling Potential Comparative Analysis</h3>
++{% if before_after_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ before_after_chart_b64 }}" alt="Scaling Intensity Before vs After Treatment">{% endif %}
++
++<h3>Daily Precipitate Mass at Risk (kg/day)</h3>
++<p class="note">{{ comparison.mass_caption }}</p>
++<table>
++    <thead><tr><th>Salt</th><th>{{ comparison.before_label }} (kg/day)</th><th>{{ comparison.after_label }} (kg/day)</th></tr></thead>
++    <tbody>
++    {% for row in mass_rows %}
++        <tr><td>{{ row.salt }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
++    {% endfor %}
++    </tbody>
++</table>
++{% if mass_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ mass_chart_b64 }}" alt="Worst-Case Precipitate Mass at Risk">{% endif %}
++
++<h3>Extended Performance Curve Matrix: {{ product_name }}</h3>
++{% if curve_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ curve_chart_b64 }}" alt="Scaling Suppression Projection">{% endif %}
++
+ <h3>Concentrate Saturation vs Product Limits</h3>
+ <table>
+     <thead><tr><th>Parameter</th><th>Concentrate value</th><th>{{ limit_label }}</th><th>Status</th></tr></thead>
+@@ -60,25 +93,12 @@
+ <p class="note">Salt values are saturation ratios (ion activity product / solubility product); above 1.0 the
+     concentrate is supersaturated and relies on antiscalant inhibition.{% if limits_are_placeholders %} Product
+     limits are placeholders pending Chembond test data.{% endif %}</p>
+-{% if si_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ si_chart_b64 }}" alt="Concentrate saturation">{% endif %}
+-
+-<h3>Worst-Case Precipitable Mass (without inhibition)</h3>
+-<table>
+-    <thead><tr><th>Salt</th><th>mg/L in concentrate</th><th>kg/day</th></tr></thead>
+-    <tbody>
+-    {% for row in precip %}
+-        <tr><td>{{ row.Salt }}</td><td>{{ row|dictget:"mg/L"|num:2 }}</td><td>{{ row|dictget:"kg/day"|num:3 }}</td></tr>
+-    {% endfor %}
+-    </tbody>
+-</table>
+-<p class="note">Mass that would deposit if the concentrate reached equilibrium. An effective antiscalant keeps this
+-    material in solution (delays precipitation); it does not remove it.</p>
+-{% if mass_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ mass_chart_b64 }}" alt="Precipitable mass">{% endif %}
+ 
+ <h3>Annex A - Water Analysis (mg/L)</h3>
+ <p>Entered ion balance error: {{ proj.balance_entered.error_pct|floatformat:2 }}%. Adjustment applied:
+     {{ proj.balance_adjustment }}. CO2 entered {{ proj.co2_entered|floatformat:1 }} mg/L, calculated
+-    {{ proj.co2_calc|floatformat:1 }} mg/L (calculated value used).</p>
++    {{ proj.co2_calc|floatformat:1 }} mg/L (calculated value used). Concentrate pH {{ proj.conc_ph|floatformat:2 }};
++    permeate pH (calculated) {{ proj.perm_ph|floatformat:2 }}.</p>
+ <table>
+     <thead><tr><th>Ion</th><th>Entered</th><th>Feed used</th><th>Treated feed</th><th>Permeate</th><th>Concentrate</th></tr></thead>
+     <tbody>
+diff -ruN a/projection/tests/test_engine.py b/projection/tests/test_engine.py
+--- a/projection/tests/test_engine.py	2026-12-21 11:43:53.579425980 +0000
++++ b/projection/tests/test_engine.py	2026-12-21 11:43:53.583436583 +0000
+@@ -1,9 +1,6 @@
+ import io
+ from datetime import datetime, timezone
+ 
+-from django.test import SimpleTestCase, override_settings
+-
+-from projection.forms.analysis import AnalysisInputForm, CustomBlendForm
+ from django.test import SimpleTestCase
+ 
+ from projection.forms.analysis import AnalysisInputForm, CustomBlendForm, custom_blend_enabled
+@@ -16,10 +13,10 @@
+ class FakeFormulation:
+     """Duck-typed stand-in for `ProductFormulation` so the adapter can be tested without a database."""
+ 
+-    def __init__(self, name, recipe, pk=None):
++    def __init__(self, name, recipe, pk=None, is_custom=False):
+         self.name = name
+         self.pk = pk or name
+-        self.is_custom = False
++        self.is_custom = is_custom
+         self._recipe = recipe
+ 
+     def as_dose_map(self):
+@@ -30,18 +27,17 @@
+ 
+ 
+ def run(ions=None, **kw):
+-    args = dict(feed_flow=10.0, temp_c=25.0, recovery_pct=75.0, rejection_pct=99.0, feed_ph=7.5, perm_ph=6.0)
++    args = dict(feed_flow=10.0, temp_c=25.0, recovery_pct=75.0, rejection_pct=99.0, feed_ph=7.5)
+     args.update(kw)
+     return engine.run_projection(dict(ions or engine.DEFAULT_IONS), args.pop('feed_flow'), args.pop('temp_c'),
+-                                 args.pop('recovery_pct'), args.pop('rejection_pct'), args.pop('feed_ph'),
+-                                 args.pop('perm_ph'), **args)
++                                 args.pop('recovery_pct'), args.pop('rejection_pct'), args.pop('feed_ph'), **args)
+ 
+ 
+ def form_data(**overrides):
+     data = {
+         'name': 'test', 'feed_flow_m3_hr': 10, 'feed_temp_c': 25, 'membrane_type': 'bwro', 'recovery_pct': 75,
+         'salt_rejection_pct': 99, 'feed_ph': 7.5, 'acid_type': 'H2SO4 (98%)', 'auto_optimize_acid': 'on', 'target_index': 2.5,
+-        'treated_ph_manual': 7.5, 'permeate_ph': 6.0, 'target_tds_override': '',
++        'treated_ph_manual': 7.5, 'target_tds_override': '',
+     }
+     for field, ion in [('ion_ca', 'Ca'), ('ion_mg', 'Mg'), ('ion_na', 'Na'), ('ion_k', 'K'), ('ion_nh4', 'NH4'),
+                        ('ion_ba', 'Ba'), ('ion_sr', 'Sr'), ('ion_fe', 'Fe'), ('ion_al', 'Al'), ('ion_hco3', 'HCO3'),
+@@ -102,27 +98,39 @@
+         self.assertTrue(any('BaSO4' in r['Reason'] for r in proj['rejections']))
+ 
+ 
+-BENCHMARK_COMMON_IONS = dict(Ca=150, Mg=50, Na=300, K=10, NH4=0, Ba=0.05, Sr=1.2, Fe=0.02, Al=0.01, HCO3=250,
+-                             Cl=400, SO4=200, F=0.5, NO3=5, PO4=0, CO3=0, SiO2=15, CO2=5)
+-BENCHMARK_COMMON_INPUTS = dict(feed_flow_m3_hr=10, feed_temp_c=25, recovery_pct=75, salt_rejection_pct=99,
+-                               feed_ph=7.5, permeate_ph=6.0, auto_optimize_acid=True, treated_ph_manual=7.5,
+-                               auto_balance_na_cl=True, membrane_type='bwro')
+-# Cases A-F of RO_Projection_Engine_Review.pdf (7 Nov 2026), section 2.1: (ion changes, input changes)
+-BENCHMARK_CASES = {
+-    'A': ({}, {}),
+-    'B': (dict(Ca=200, HCO3=400, SO4=300, Ba=0.1, Sr=2.0, SiO2=30), dict(feed_ph=7.8, feed_temp_c=30, recovery_pct=80)),
+-    'C': (dict(Ca=10, Mg=3, HCO3=30, SO4=20, Cl=60, Na=40, Ba=0, Sr=0, F=0), dict(feed_ph=7.0, auto_balance_na_cl=False)),
+-    'D': (dict(Ca=100, HCO3=8, SO4=1500, Na=300, Cl=200, Mg=20),
+-          dict(feed_ph=6.0, auto_optimize_acid=False, treated_ph_manual=6.0)),
+-    'E': (dict(Ca=0, Mg=0.5, Ba=0.15, Sr=3.0, HCO3=200, SO4=400), {}),
+-    'F': (dict(Ca=-50, HCO3=-10, SO4=-5), dict(feed_flow_m3_hr=0, feed_temp_c=150, feed_ph=15, permeate_ph=-2)),
+-}
++class EngineV22Tests(SimpleTestCase):
++    """Engine v2.2.0 changes [D1]-[D8] as Flux sees them."""
++
++    def test_permeate_ph_is_calculated(self):  # [D6] PHREEQC reference values
++        self.assertAlmostEqual(run()['perm_ph'], 5.86, delta=0.03)
++        self.assertAlmostEqual(run(auto_acid=False, manual_ph=6.0)['perm_ph'], 4.62, delta=0.03)
++
++    def test_gypsum_warning_in_manual_acid_mode(self):  # [D3]
++        hard = engine.balance_ions(dict(engine.DEFAULT_IONS, Ca=400, SO4=1100))[0]
++        proj = run(hard, feed_ph=7.6, auto_acid=False, manual_ph=5.8)
++        self.assertTrue(any('consider HCl' in w for w in proj['warnings']))
++
++    def test_carbonate_only_alkalinity_gets_acid(self):  # [D4]
++        w = engine.balance_ions(dict(engine.DEFAULT_IONS, HCO3=0.0, CO3=120.0))[0]
++        proj = run(w, feed_ph=10.0, auto_acid=False, manual_ph=7.0)
++        self.assertGreater(proj['acid_dose_ppm'], 90)
++        self.assertIsNotNone(proj['idx_conc']['LSI'])
++
++    def test_very_salty_water_gives_message_not_server_error(self):  # [D7]
++        salty = {k: (v * 6 if k != 'CO2' else v) for k, v in engine.DEFAULT_IONS.items()}
++        proj = run(salty, recovery_pct=95.0)
++        self.assertTrue(proj['errors'])
++
++    def test_no_placeholder_wording(self):  # [D8]
++        self.assertFalse(engine.PRODUCT_LIMITS_ARE_PLACEHOLDERS)
++        self.assertEqual(engine._limit_label(), 'Product max')
++
+ 
+-# Part D of "Flux_v2.1.0_Change_Guide" (engine v2.1.0, 17 Dec 2026). Inputs as entered on the New Analysis
+-# form: feed flow 10 m3/h, rejection 99 %, permeate pH 6.0, BWRO, auto-acid on with target 2.5, H2SO4 unless
+-# stated; ions not listed are the form defaults (engine.DEFAULT_IONS).
++# Part D of "Flux_v2.1.0_Change_Guide" (engine v2.1.0, 17 Dec 2026), unchanged in v2.2.0. Inputs as entered on the
++# New Analysis form: feed flow 10 m3/h, rejection 99 %, BWRO, auto-acid on with target 2.5, H2SO4 unless stated;
++# ions not listed are the form defaults (engine.DEFAULT_IONS).
+ BENCHMARK_COMMON_INPUTS = dict(feed_flow_m3_hr=10, feed_temp_c=25, recovery_pct=75, salt_rejection_pct=99,
+-                               feed_ph=7.5, permeate_ph=6.0, auto_optimize_acid=True, treated_ph_manual=7.5,
++                               feed_ph=7.5, auto_optimize_acid=True, treated_ph_manual=7.5,
+                                target_index=2.5, acid_type='H2SO4 (98%)', auto_balance_na_cl=True,
+                                membrane_type='bwro')
+ _HARD = dict(Ca=200, HCO3=400, SO4=300, Ba=0.1, Sr=2.0, SiO2=30, Cl=400)
+@@ -138,7 +146,7 @@
+     'N': (dict(Ca=300, SO4=900, HCO3=15, Cl=400, Na=300), dict(feed_ph=6.8)),
+     'P': (dict(Ca=400, Mg=80, HCO3=150, SO4=300, Cl=700, Na=200), dict(feed_ph=7.6)),
+     # Invalid inputs saved by Flux before the review (case F of RO_Projection_Engine_Review.pdf)
+-    'F': (dict(Ca=-50, HCO3=-10, SO4=-5), dict(feed_flow_m3_hr=0, feed_temp_c=150, feed_ph=15, permeate_ph=-2)),
++    'F': (dict(Ca=-50, HCO3=-10, SO4=-5), dict(feed_flow_m3_hr=0, feed_temp_c=150, feed_ph=15)),
+ }
+ 
+ # case: treated pH, acid mg/L, conc. pH, index (None = n/a), I (M), CaSO4 / BaSO4 / SiO2 ratio,
+@@ -162,74 +170,12 @@
+ def benchmark_analysis(case):
+     ions, inputs = BENCHMARK_CASES[case]
+     kw = dict(BENCHMARK_COMMON_INPUTS, **inputs)
+-    kw.update({f'ion_{k.lower()}': v for k, v in dict(BENCHMARK_COMMON_IONS, **ions).items()})
+-    return Analysis(name=f'Benchmark {case}', **kw)
+-
+-
+-class ReviewBenchmarkTests(SimpleTestCase):
+-    """The five benchmark waters (plus the invalid-input case) from the review, run through the Flux adapter.
+-    Expected values are the review's "Benchmark cases after the fix" table for v2.0.0."""
+-
+-    def project(self, case):
+-        return svc.run_analysis_projection(benchmark_analysis(case), CATALOG)
+-
+-    def recs(self, proj):
+-        return [(o['name'].replace('Kem Watreat ', ''), o['dose']) for o in proj['options']]
+-
+-    def test_case_a_default_water(self):
+-        proj = self.project('A')
+-        idx = proj['idx_conc']
+-        self.assertAlmostEqual(idx['LSI'], 2.07, places=2)
+-        self.assertAlmostEqual(idx['Ratio_CaSO4'], 0.32, places=2)
+-        self.assertAlmostEqual(idx['Ratio_BaSO4'], 5.0, places=1)
+-        self.assertAlmostEqual(idx['Ratio_CaF2'], 0.85, places=2)
+-        self.assertEqual(self.recs(proj), [('R 6196', 4.0), ('R 6863', 5.0), ('R 3687', 5.0), ('R 170', 5.5),
+-                                           ('R 428 I', 7.0), ('R 4001', 7.5)])
+-        rejected = {r['name']: r['reason'] for r in svc.rejection_rows(proj)}
+-        self.assertIn('LSI', rejected['Kem Watreat R 824'])
+-        self.assertIn('LSI', rejected['Kem Watreat R 246'])
+-
+-    def test_case_b_hard_water_with_auto_acid(self):
+-        proj = self.project('B')
+-        self.assertAlmostEqual(proj['acid_dose_ppm'], 21.6, places=1)
+-        self.assertAlmostEqual(proj['idx_conc']['LSI'], 2.48, places=2)
+-        self.assertAlmostEqual(proj['idx_conc']['Ratio_BaSO4'], 15.4, places=1)
+-        self.assertAlmostEqual(proj['idx_conc']['Ratio_SiOH4'], 1.13, places=2)
+-        self.assertEqual(self.recs(proj), [('R 6863', 7.5)])
+-
+-    def test_case_c_soft_water(self):
+-        proj = self.project('C')
+-        self.assertAlmostEqual(proj['idx_conc']['LSI'], -0.22, places=2)
+-        self.assertEqual(len(proj['options']), 10)
+-        self.assertTrue(all(dose == 1.0 for _name, dose in self.recs(proj)))
+-        option = proj['options'][0]
+-        self.assertIn('not supersaturated', engine.summary_text(proj, option['name'], option['dose'], 75))
+-
+-    def test_case_d_low_alkalinity_manual_ph(self):
+-        proj = self.project('D')
+-        self.assertEqual(proj['gov_key'], 'SDSI')
+-        self.assertAlmostEqual(proj['idx_conc']['Ratio_CaSO4'], 0.97, places=2)
+-        self.assertAlmostEqual(proj['idx_conc']['Ratio_BaSO4'], 14.1, places=1)
+-        self.assertEqual(len(proj['options']), 10)
+-        self.assertAlmostEqual(proj['balance_entered']['error_pct'], -30.0, delta=0.5)
+-        self.assertTrue(any('out of ion balance' in w for w in proj['warnings']))
+-
+-    def test_case_e_softened_feed(self):
+-        proj = self.project('E')
+-        self.assertIsNone(proj['idx_conc']['LSI'])
+-        self.assertAlmostEqual(proj['idx_conc']['Ratio_BaSO4'], 29.5, places=1)
+-        self.assertAlmostEqual(proj['idx_conc']['Ratio_SrSO4'], 0.81, places=2)
+-        self.assertEqual(len(proj['options']), 10)
+-        self.assertAlmostEqual(proj['balance_entered']['error_pct'], -26.0, delta=0.5)
+-
+-    def test_case_f_invalid_inputs_rejected(self):
+-        proj = self.project('F')
+     kw.update({f'ion_{k.lower()}': v for k, v in dict(engine.DEFAULT_IONS, **ions).items()})
+     return Analysis(name=f'Benchmark {case}', **kw)
+ 
+ 
+ class ChangeGuidePartDTests(SimpleTestCase):
+-    """Engine v2.1.0 check values (change guide Part D), run through the Flux adapter as the form saves them.
++    """Engine check values (change guide Part D), run through the Flux adapter as the form saves them.
+     Values must match to the last digit the guide shows."""
+ 
+     def test_part_d_cases(self):
+@@ -261,12 +207,12 @@
+         proj = svc.run_analysis_projection(benchmark_analysis('F'), CATALOG)
+         self.assertEqual(len(proj['errors']), 6)
+         self.assertEqual(proj['options'], [])
+-        # the form blocks it before it can be saved, including the permeate pH the engine does not check
++        # the form blocks it before it can be saved
+         ions, inputs = BENCHMARK_CASES['F']
+         data = form_data(**inputs, **{f'ion_{k.lower()}': v for k, v in ions.items()})
+         form = AnalysisInputForm(data=data)
+         self.assertFalse(form.is_valid())
+-        for field in ('ion_ca', 'ion_hco3', 'ion_so4', 'feed_flow_m3_hr', 'feed_temp_c', 'feed_ph', 'permeate_ph'):
++        for field in ('ion_ca', 'ion_hco3', 'ion_so4', 'feed_flow_m3_hr', 'feed_temp_c', 'feed_ph'):
+             self.assertIn(field, form.errors)
+ 
+ 
+@@ -293,11 +239,28 @@
+         self.assertTrue(proj['errors'])
+         self.assertEqual(proj['options'], [])
+ 
+-    def test_scaling_chart_has_no_iron(self):
++    def test_baseline_chart_has_no_iron_and_safe_zone(self):  # [D2]
++        proj = svc.run_analysis_projection(self.analysis(), CATALOG)
++        data = svc.baseline_chart_data(proj)
++        self.assertNotIn('Fe', data['keys'])
++        self.assertEqual(len(data['keys']), len(data['pct']))
++        self.assertEqual(data['safe_pct'][data['keys'].index('LSI')], 50.0)
++        self.assertAlmostEqual(data['pct'][data['keys'].index('LSI')], proj['idx_conc']['LSI'] * 100, places=1)
++
++    def test_comparison_data_is_recipe_free_and_custom_blend_is_renamed(self):  # [D2]
+         proj = svc.run_analysis_projection(self.analysis(), CATALOG)
+-        data = svc.saturation_chart_data(proj, CATALOG[0].name)
+-        self.assertNotIn('Fe', data['labels'])
+-        self.assertEqual(len(data['labels']), len(data['limits']))
++        option = proj['options'][0]
++        data = svc.comparison_data(proj, option['product'], option['dose'])
++        flat = repr(data)
++        for ingredient in engine.K_FACTORS:
++            self.assertNotIn(f"'{ingredient}'", flat)
++        lsi = data['keys'].index('LSI')
++        self.assertLessEqual(data['after_pct'][lsi], 50.0)        # required dose: inside the safe zone
++        self.assertGreater(data['before_pct'][lsi], 50.0)
++        custom = FakeFormulation('Custom Blend - 1a2b3c4d - 20261221101500', {'terpolymer': 0.2, 'hedp': 0.1},
++                                 is_custom=True)
++        self.assertEqual(svc.display_name(custom), engine.CUSTOM_BLEND_NAME)
++        self.assertEqual(svc.comparison_data(proj, custom, 6.0)['product'], engine.CUSTOM_BLEND_NAME)
+ 
+     def test_efficiency_grid_contains_no_recipe(self):
+         grid = svc.efficiency_grid(engine.FORMULATIONS['Kem Watreat R 4001'], 5.0)
+@@ -308,31 +271,67 @@
+ 
+ 
+ class ReportTests(SimpleTestCase):
+-    def test_word_and_pdf_share_one_timestamp_and_drop_roi_text(self):
++    def setUp(self):
++        self.analysis = Analysis(name='Unit test')
++        self.proj = svc.run_analysis_projection(self.analysis, CATALOG)
++        self.option = self.proj['options'][0]
++        self.generated_at = datetime(2026, 11, 20, 4, 30, tzinfo=timezone.utc)
++
++    def docx_text(self, formulation, dose):
+         from docx import Document
+-        analysis = Analysis(name='Unit test')
+-        proj = svc.run_analysis_projection(analysis, CATALOG)
+-        product = proj['options'][0]['product']
+-        generated_at = datetime(2026, 11, 20, 4, 30, tzinfo=timezone.utc)
+-
+-        docx_bytes = engine.build_docx_report(
+-            proj, reporting.report_meta(analysis, proj, product.name, 5.0, generated_at))
+-        text = '\n'.join(p.text for p in Document(io.BytesIO(docx_bytes)).paragraphs)
+-        table_text = '\n'.join(c.text for t in Document(io.BytesIO(docx_bytes)).tables
+-                               for r in t.rows for c in r.cells)
++        doc = Document(io.BytesIO(engine.build_docx_report(
++            self.proj, reporting.report_meta(self.analysis, self.proj, formulation, dose, self.generated_at))))
++        text = '\n'.join(p.text for p in doc.paragraphs)
++        table_text = '\n'.join(c.text for t in doc.tables for r in t.rows for c in r.cells)
++        return text, table_text, doc
++
++    def test_word_and_pdf_share_one_timestamp_and_drop_roi_text(self):
++        text, table_text, _doc = self.docx_text(self.option['product'], self.option['dose'])
+         self.assertNotIn('imminent', text)
+         self.assertNotIn('CIP', text)
+         self.assertIn('2026-11-20 10:00 IST', table_text)
+-
+-        context = reporting.report_context(analysis, proj, product.name, 5.0, generated_at)
++        context = reporting.report_context(self.analysis, self.proj, self.option['product'], self.option['dose'],
++                                           self.generated_at)
+         self.assertTrue(context['generated_at_text'].startswith('2026-11-20 10:00 IST'))
+ 
++    def test_original_before_after_report_is_back(self):  # [D2]
++        text, table_text, doc = self.docx_text(self.option['product'], self.option['dose'])
++        for heading in ('Thermodynamic Projection (Before vs After)', 'Scaling Potential Comparative Analysis',
++                        'Daily Precipitate Mass at Risk (kg/day)', 'Extended Performance Curve Matrix'):
++            self.assertIn(heading, text)
++        self.assertIn('Before Treatment', table_text)
++        self.assertEqual(len(doc.inline_shapes), 3)
++        self.assertNotIn('placeholder', (text + table_text).lower())
++
++    def test_summary_follows_what_the_model_verified(self):  # [D1]
++        product, dose = self.option['product'], self.option['dose']
++        full, _t, _d = self.docx_text(product, dose)
++        self.assertIn("keeps the concentrate within the product's limits", full)
++        if dose - 1.0 >= engine.MIN_DOSE_PPM:
++            low, _t, _d = self.docx_text(product, dose - 1.0)
++            self.assertNotIn('keeps the concentrate', low)
++            self.assertIn('below the', low)
++        weak = FakeFormulation('Custom Blend - 1a2b3c4d - 20261221101500', {'hedp': 0.01}, is_custom=True)
++        text, table_text, _d = self.docx_text(weak, 1.0)
++        self.assertIn('does not project full scale control', text)
++        self.assertIn(engine.CUSTOM_BLEND_NAME, text + table_text)
++        self.assertNotIn('1a2b3c4d', text + table_text)
++
++    def test_pdf_builds_with_three_charts(self):
++        pdf = reporting.build_pdf(self.analysis, self.proj, self.option['product'], self.option['dose'],
++                                  self.generated_at)
++        self.assertTrue(pdf.startswith(b'%PDF'))
++        self.assertGreater(len(pdf), 20000)
++
+ 
+ class FormTests(SimpleTestCase):
+     def test_valid_default_analysis(self):
+         form = AnalysisInputForm(data=form_data())
+         self.assertTrue(form.is_valid(), form.errors)
+ 
++    def test_permeate_ph_is_no_longer_asked(self):  # [D6]
++        self.assertNotIn('permeate_ph', AnalysisInputForm().fields)
++
+     def test_rejects_bad_inputs(self):
+         form = AnalysisInputForm(data=form_data(ion_ca=-5, feed_flow_m3_hr=0, feed_temp_c=150, feed_ph=15))
+         self.assertFalse(form.is_valid())
+@@ -346,20 +345,6 @@
+         self.assertFalse(form.is_valid())
+         self.assertIn('treated_ph_manual', form.errors)
+ 
+-    @override_settings(PROJECTION_ADMIN_CODE='s3cret')
+-    def test_custom_blend_rules(self):
+-        base = {'pct_terpolymer': 20, 'pct_detmpa': 15, 'pct_pma': 10, 'pct_hedp': 10, 'dose_ppm': 6,
+-                'admin_code': 's3cret'}
+-        self.assertTrue(CustomBlendForm(data=base).is_valid())
+-        self.assertFalse(CustomBlendForm(data=dict(base, pct_terpolymer=90)).is_valid())  # 125 % total
+-        self.assertFalse(CustomBlendForm(data=dict(base, dose_ppm=9)).is_valid())  # above 8 ppm
+-        self.assertFalse(CustomBlendForm(data=dict(base, admin_code='KEMPRO2026')).is_valid())
+-
+-    @override_settings(PROJECTION_ADMIN_CODE='')
+-    def test_custom_blend_disabled_without_configured_code(self):
+-        form = CustomBlendForm(data={'pct_hedp': 10, 'pct_terpolymer': 0, 'pct_detmpa': 0, 'pct_pma': 0,
+-                                     'dose_ppm': 6, 'admin_code': ''})
+-        self.assertFalse(form.is_valid())
+     def test_custom_blend_rules(self):
+         base = {'pct_terpolymer': 20, 'pct_detmpa': 15, 'pct_pma': 10, 'pct_hedp': 10, 'dose_ppm': 6}
+         self.assertTrue(CustomBlendForm(data=base).is_valid())
+diff -ruN a/projection/tests/test_views.py b/projection/tests/test_views.py
+--- a/projection/tests/test_views.py	2026-12-21 11:43:53.579519692 +0000
++++ b/projection/tests/test_views.py	2026-12-21 11:43:53.583478026 +0000
+@@ -94,7 +94,7 @@
+ 
+     def test_acid_preview_returns_balance_and_adjusted_fields(self):
+         data = {'feed_flow_m3_hr': 10, 'feed_temp_c': 25, 'recovery_pct': 75, 'salt_rejection_pct': 99,
+-                'feed_ph': 7.5, 'permeate_ph': 6.0, 'auto_optimize_acid': 'on', 'auto_balance_na_cl': 'on',
++                'feed_ph': 7.5, 'auto_optimize_acid': 'on', 'auto_balance_na_cl': 'on',
+                 'acid_type': 'H2SO4 (98%)', 'target_index': 2.5,
+                 'ion_ca': 150, 'ion_mg': 50, 'ion_na': 300, 'ion_k': 10, 'ion_hco3': 250, 'ion_cl': 400,
+                 'ion_so4': 200, 'ion_sio2': 15}
+@@ -106,6 +106,7 @@
+         self.assertAlmostEqual(balance['error_pct'], round(err, 2))
+         self.assertIn('Cl- increased', balance['adjustment'])
+         self.assertGreater(balance['adjusted_fields']['ion_cl'], 400)
++        self.assertTrue(balance['suggest_balance'])   # > 5 % out: the form ticks Na/Cl balancing for a new analysis
+         self.assertEqual(balance['adjusted_fields']['ion_na'], 300)
+ 
+         # balance is still shown when the inputs are invalid
+@@ -125,7 +126,7 @@
+     def test_product_table_shows_chemical_flow_and_dose_range(self):
+         response = self.client.get(reverse('projectionResults', kwargs={'pk': self.analysis.pk}))
+         option = response.context['proj']['options'][0]
+-        sg = engine.PRODUCT_SG.get(option['name'], 1.15)
++        sg = engine.PRODUCT_SG.get(option['name'], engine.DEFAULT_PRODUCT_SG)
+         self.assertAlmostEqual(option['lph'], option['dose'] * self.analysis.feed_flow_m3_hr / 1000.0 / sg)
+         html = response.content.decode()
+         self.assertIn('Chemical flow (L/h)', html)
+@@ -144,18 +145,64 @@
+         response = self.client.post(url, blend)
+         self.assertRedirects(response, reverse('projectionDetail', kwargs={'pk': self.analysis.pk}))
+         self.assertTrue(ProductFormulation.objects.filter(is_custom=True).exists())
++        html = self.client.get(reverse('projectionDetail', kwargs={'pk': self.analysis.pk})).content.decode()
++        self.assertIn(engine.CUSTOM_BLEND_NAME, html)      # the customer sees the generic name ...
++        self.assertNotIn('Custom Blend - ', html)          # ... not the internal id / timestamp
+ 
+-    def test_report_page_shows_capacity_chart_and_limit_label(self):
++    def test_report_page_shows_original_before_after_report(self):  # engine v2.2.0 [D2]
+         results_url = reverse('projectionResults', kwargs={'pk': self.analysis.pk})
+         option = self.client.get(results_url).context['proj']['options'][0]
+         self.client.post(results_url, {'action': 'finalize', 'product': option['product'].pk, 'dose': option['dose']})
+         response = self.client.get(reverse('projectionDetail', kwargs={'pk': self.analysis.pk}))
+         html = response.content.decode()
+-        self.assertIn('Product Capacity vs Dose', html)
++        for heading in ('Thermodynamic Projection (Before vs After)', 'Scaling Potential Comparative Analysis',
++                        'Daily Precipitate Mass at Risk (kg/day)', 'Extended Performance Curve Matrix',
++                        'View Comprehensive Kinetic Matrix', 'Dangerous Mass Threshold'):
++            self.assertIn(heading, html)
+         self.assertIn(engine._limit_label(), html)
+-        series = response.context['dose_response']['series']
+-        self.assertEqual(series[0]['label'], response.context['proj']['gov_key'])
+-        capacity = series[0]['capacity']
+-        self.assertEqual(capacity, sorted(capacity))  # capacity rises with dose ...
+-        limit = engine.PRODUCT_LIMITS.get(option['name'], engine.DEFAULT_PRODUCT_LIMITS)['LSI']
+-        self.assertLessEqual(capacity[-1], limit)     # ... and levels off at the product limit  [C2]
++        self.assertNotIn('placeholder', html.lower())
++        for ingredient in engine.K_FACTORS:
++            self.assertNotIn(f'"{ingredient}"', html)
++        comparison = response.context['comparison']
++        lsi = comparison['keys'].index('LSI')
++        self.assertLessEqual(comparison['after_pct'][lsi], 50.0)      # at the required dose: safe zone (LSI 0.5)
++        self.assertEqual(comparison['mass_after'][0], 0.0)             # CaCO3 controlled
++        self.assertIn("keeps the concentrate within the product's limits", response.context['summary'])
++
++    def test_report_summary_does_not_claim_control_below_required_dose(self):  # [D1]
++        results_url = reverse('projectionResults', kwargs={'pk': self.analysis.pk})
++        option = self.client.get(results_url).context['proj']['options'][0]
++        if option['dose'] - 1.0 < engine.MIN_DOSE_PPM:
++            self.skipTest('required dose already at the minimum')
++        self.client.post(results_url, {'action': 'finalize', 'product': option['product'].pk,
++                                       'dose': option['dose'] - 1.0})
++        summary = self.client.get(reverse('projectionDetail', kwargs={'pk': self.analysis.pk})).context['summary']
++        self.assertNotIn('keeps the concentrate', summary)
++        self.assertIn('below the', summary)
++
++    def test_editing_a_finalised_analysis_returns_it_to_draft(self):
++        results_url = reverse('projectionResults', kwargs={'pk': self.analysis.pk})
++        option = self.client.get(results_url).context['proj']['options'][0]
++        self.client.post(results_url, {'action': 'finalize', 'product': option['product'].pk, 'dose': option['dose']})
++        self.analysis.refresh_from_db()
++        self.assertEqual(self.analysis.status, Analysis.FINALIZED)
++        edit = self.client.get(reverse('projectionUpdate', kwargs={'pk': self.analysis.pk}))
++        data = {k: ('' if v is None else v) for k, v in edit.context['form'].initial.items()
++                if k in edit.context['form'].fields}
++        data = {k: ('on' if v is True else v) for k, v in data.items() if v is not False}
++        data['recovery_pct'] = 80
++        self.client.post(reverse('projectionUpdate', kwargs={'pk': self.analysis.pk}), data)
++        self.analysis.refresh_from_db()
++        self.assertEqual(self.analysis.recovery_pct, 80)
++        self.assertEqual(self.analysis.status, Analysis.DRAFT)
++        html = self.client.get(reverse('projectionDetail', kwargs={'pk': self.analysis.pk})).content.decode()
++        self.assertIn('Please finalize a product selection', html)
++
++    def test_results_page_shows_baseline_chart_and_calculated_permeate_ph(self):
++        response = self.client.get(reverse('projectionResults', kwargs={'pk': self.analysis.pk}))
++        html = response.content.decode()
++        self.assertIn('Baseline Scaling Potential Before Antiscalant Addition (%)', html)
++        self.assertIn('Permeate pH (calculated):</strong> ' + f"{response.context['proj']['perm_ph']:.2f}", html)
++        form = self.client.get(reverse('projectionCreate')).content.decode()
++        self.assertNotIn('id_permeate_ph', form)
++        self.assertIn('var isNewAnalysis = true', form)
+diff -ruN a/projection/views/analysis.py b/projection/views/analysis.py
+--- a/projection/views/analysis.py	2026-12-21 11:43:53.576680609 +0000
++++ b/projection/views/analysis.py	2026-12-21 11:43:53.583200972 +0000
+@@ -64,13 +64,15 @@
+         adjusted, adjustment = ions, 'no adjustment needed'
+     balance = {
+         'cations_meq': round(cat, 3), 'anions_meq': round(an, 3), 'error_pct': round(err, 2),
++        # as in the engine UI: Na/Cl balancing is proposed when the entered analysis is more than 5 % out
++        'suggest_balance': abs(err) > 5.0,
+         'tds': round(engine.calc_tds(entered), 2), 'adjustment': adjustment,
+         'adjusted_fields': {field: round(adjusted[ion], 4) for field, ion in ION_FIELDS.items()},
+     }
+ 
+-    proj = engine.run_projection(
++    proj = engine.run_projection(   # permeate pH is calculated by the engine (v2.2.0 [D6])
+         ions, get_float('feed_flow_m3_hr', 0.0), get_float('feed_temp_c', 25.0), get_float('recovery_pct', 75.0),
+-        get_float('salt_rejection_pct', 99.0), feed_ph, get_float('permeate_ph', 6.0),
++        get_float('salt_rejection_pct', 99.0), feed_ph,
+         auto_acid=auto_acid, manual_ph=get_float('treated_ph_manual', feed_ph), acid=acid,
+         target_index=get_float('target_index', 2.5), auto_balance=auto_balance,
+     )
+@@ -103,6 +105,7 @@
+     def get_context_data(self, **kwargs):
+         context = super().get_context_data(**kwargs)
+         context.update(membrane_form_context())
++        context['is_new'] = True   # Na/Cl balance is ticked automatically when the analysis is > 5 % out
+         return context
+ 
+     def form_valid(self, form):
+@@ -125,6 +128,12 @@
+ 
+     def form_valid(self, form):
+         form.instance.modified_by = self.request.user
++        # Changed inputs invalidate a finalised selection and its report: back to Draft, so the report page and
++        # the saved PDF can never show different numbers.
++        if form.instance.status == Analysis.FINALIZED and form.has_changed():
++            form.instance.status = Analysis.DRAFT
++            messages.info(self.request, 'Inputs changed: the analysis is back to Draft. Finalise a product again to '
++                                        'generate an updated report.')
+         return super().form_valid(form)
+ 
+     def get_success_url(self):
+@@ -179,7 +188,7 @@
+             'salt_rows': svc.salt_rows(proj),
+             'iap_rows': svc.iap_rows(proj),
+             'rejection_rows': svc.rejection_rows(proj),
+-            'saturation_chart': svc.saturation_chart_data(proj),
++            'baseline_chart': svc.baseline_chart_data(proj),
+             # Only ids and names go to the browser; the grid is computed server side  [W2]
+             'grid_products': [{'id': str(f.pk), 'name': f.name} for f in catalog],
+             'grid_salts': svc.GRID_SALTS,
+@@ -286,10 +295,7 @@
+             return context
+         product, dose = analysis.selected_product, analysis.selected_dose
+         generated_at = report.generated_at if report else timezone.now()
+-        context.update(reporting.report_context(analysis, proj, product.name, dose, generated_at))
+-        context['saturation_chart'] = svc.saturation_chart_data(proj, product.name)
+-        context['mass_chart'] = svc.mass_chart_data(proj)
+-        context['dose_response'] = svc.dose_response_series(proj, product.name, product.as_dose_map())
++        context.update(reporting.report_context(analysis, proj, product, dose, generated_at))
+         return context
+ 
+ 

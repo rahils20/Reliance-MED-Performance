@@ -1,0 +1,429 @@
+{% extends 'projection/page_layout.html' %}
+{% load crispy_forms_filters %}
+{% load static %}
+{% load projection_filters %}
+{% block content %}
+    <div class="row">
+        <div class="col-12">
+            {% if messages %}
+                <ul class="messages">
+                    {% for message in messages %}
+                        <li{% if message.tags %} class="text-{{ message.tags }}"{% endif %}>{{ message }}</li>
+                    {% endfor %}
+                </ul>
+            {% endif %}
+
+            <div class="card card-fluid mb-3">
+                <div class="card-header d-flex align-items-center bg-light">
+                    <div><i class="fas fa-flask mr-1"></i> {{ analysis.name|default:"RO Analysis" }}</div>
+                    <div class="card-header-control ml-auto">
+                        <a href="{% url 'projectionUpdate' pk=analysis.pk %}" class="btn btn-sm btn-secondary">
+                            <span class="fa fa-edit"></span> Edit Inputs</a>
+                        <a href="{% url 'projectionList' %}" class="btn btn-sm btn-secondary">
+                            <i class="fas fa-angle-left"></i> Back to List</a>
+                    </div>
+                </div>
+                <div class="card-body">
+                {% if proj.errors %}
+                    <div class="alert alert-danger">
+                        <strong><i class="fas fa-times-circle mr-1"></i> This analysis cannot be calculated.</strong>
+                        Correct the inputs below with <a href="{% url 'projectionUpdate' pk=analysis.pk %}">Edit Inputs</a>.
+                        <ul class="mb-0 mt-2">{% for e in proj.errors %}<li>{{ e }}</li>{% endfor %}</ul>
+                    </div>
+                {% else %}
+                    {% if proj.feal_advisory %}
+                        <div class="alert alert-warning">
+                            <i class="fas fa-exclamation-triangle mr-1"></i>
+                            Pre-treatment advisory: feed iron or aluminium above 0.05 mg/L. Antiscalant and acid do
+                            not dissolve oxidised metals; consider greensand/Birm or coagulation-assisted multimedia
+                            filtration upstream.
+                        </div>
+                    {% endif %}
+                    {% for w in proj.warnings %}
+                        <div class="alert alert-warning"><i class="fas fa-exclamation-triangle mr-1"></i> {{ w }}</div>
+                    {% endfor %}
+
+                    <ul class="nav nav-tabs" id="resultsTabs" role="tablist">
+                        <li class="nav-item">
+                            <a class="nav-link active" id="tab-profiling-tab" data-toggle="tab" href="#tab-profiling"
+                               role="tab" aria-controls="tab-profiling" aria-selected="true">
+                                <i class="fas fa-chart-line mr-1"></i> Thermodynamic Profiling
+                            </a>
+                        </li>
+                        {% comment %}
+                        Efficiency grid tab is hidden (see commit "hide grid in ro projection analysis").
+                        The pane below works if this is re-enabled: the grid is computed on the server.
+                        <li class="nav-item">
+                            <a class="nav-link" id="tab-projectx-tab" data-toggle="tab" href="#tab-projectx"
+                               role="tab" aria-controls="tab-projectx" aria-selected="false">
+                                <i class="fas fa-vial mr-1"></i> Formulation Efficiency Grid
+                            </a>
+                        </li>
+                        {% endcomment %}
+                        <li class="nav-item">
+                            <a class="nav-link" id="tab-ai-tab" data-toggle="tab" href="#tab-ai"
+                               role="tab" aria-controls="tab-ai" aria-selected="false">
+                                <i class="fas fa-robot mr-1"></i> Product Selection
+                                {% if proj.options %}
+                                    <span class="badge badge-success ml-1">{{ proj.options|length }} viable</span>
+                                {% else %}
+                                    <span class="badge badge-warning ml-1">None viable</span>
+                                {% endif %}
+                            </a>
+                        </li>
+                    </ul>
+
+                    <div class="tab-content pt-4" id="resultsTabContent">
+                        <div class="tab-pane fade show active" id="tab-profiling" role="tabpanel"
+                             aria-labelledby="tab-profiling-tab">
+
+                            <h6>Water Profile Verification (as entered)</h6>
+                            <div class="row mb-2">
+                                <div class="col-md-3"><strong>Cations:</strong> {{ balance.cat_meq|floatformat:3 }} meq/L</div>
+                                <div class="col-md-3"><strong>Anions:</strong> {{ balance.an_meq|floatformat:3 }} meq/L</div>
+                                <div class="col-md-3">
+                                    {% if balance.abs_error_pct <= 5.0 %}
+                                        <span class="text-success"><i class="fas fa-check-circle"></i>
+                                            Entered balance error: {{ balance.error_pct|floatformat:2 }}% (OK)</span>
+                                    {% elif balance.abs_error_pct <= 10.0 %}
+                                        <span class="text-warning"><i class="fas fa-exclamation-circle"></i>
+                                            Entered balance error: {{ balance.error_pct|floatformat:2 }}%</span>
+                                    {% else %}
+                                        <span class="text-danger"><i class="fas fa-times-circle"></i>
+                                            Entered balance error: {{ balance.error_pct|floatformat:2 }}% &mdash;
+                                            check the lab analysis</span>
+                                    {% endif %}
+                                </div>
+                                <div class="col-md-3"><strong>TDS excl. CO2:</strong> {{ balance.tds|floatformat:2 }} mg/L</div>
+                            </div>
+                            <p class="small mb-3">
+                                <strong>Na/Cl balance adjustment used in the calculation:</strong>
+                                {{ proj.balance_adjustment }}.
+                                <strong>CO2:</strong> entered {{ proj.co2_entered|floatformat:1 }} mg/L, calculated
+                                from pH and alkalinity {{ proj.co2_calc|floatformat:1 }} mg/L (calculated value used).
+                            </p>
+
+                            {% if proj.acid_dose_ppm > 0 %}
+                                <div class="alert alert-success"><i class="fas fa-tint mr-1"></i>
+                                    Required acid dose ({{ proj.acid }}): {{ proj.acid_dose_ppm|floatformat:2 }} mg/L
+                                    &mdash; Treated feed pH: {{ proj.treated_ph|floatformat:2 }}</div>
+                            {% endif %}
+
+                            <div class="row mb-3">
+                                <div class="col-md-3"><strong>Concentration Factor (CF):</strong> {{ proj.cf|floatformat:2 }}x</div>
+                                <div class="col-md-3"><strong>Salt Passage:</strong> {{ salt_passage_pct|floatformat:1 }}%</div>
+                                <div class="col-md-3"><strong>Governing CaCO3 index:</strong> {{ proj.gov_key }}</div>
+                                <div class="col-md-3"><strong>Permeate pH (calculated):</strong> {{ proj.perm_ph|floatformat:2 }}</div>
+                            </div>
+
+                            <h6>Ion Concentrations (mg/L)</h6>
+                            <p class="text-muted small">Raw Feed is the analysis used in the calculation (after any
+                                balance adjustment and with calculated CO2).</p>
+                            <div class="table-responsive mb-3">
+                                <table class="table table-sm table-bordered">
+                                    <thead class="thead-light">
+                                    <tr><th>Ion</th><th>Entered</th>{% for n in stream_names %}<th>{{ n }}</th>{% endfor %}</tr>
+                                    </thead>
+                                    <tbody>
+                                    {% for row in ion_rows %}
+                                        <tr>
+                                            <td>{{ row.label }}</td>
+                                            <td>{{ row.entered|num:2 }}</td>
+                                            {% for v in row.values %}<td>{{ v|num:2 }}</td>{% endfor %}
+                                        </tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            <h6>Indices &amp; Ionic Strength</h6>
+                            <div class="table-responsive mb-3">
+                                <table class="table table-sm table-bordered">
+                                    <thead class="thead-light">
+                                    <tr><th>Parameter</th>{% for n in stream_names %}<th>{{ n }}</th>{% endfor %}</tr>
+                                    </thead>
+                                    <tbody>
+                                    {% for row in index_rows %}
+                                        <tr>
+                                            <td>{{ row.label }}</td>
+                                            {% for v in row.values %}
+                                                <td>{% if forloop.parentloop.counter == 4 %}{{ v|num:1 }}{% elif forloop.parentloop.counter == 3 %}{{ v|num:4 }}{% else %}{{ v|num:3 }}{% endif %}</td>
+                                            {% endfor %}
+                                        </tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+                            {% if proj.idx_conc.LSI is None %}
+                                <p class="text-muted small"><i class="fas fa-info-circle"></i> LSI / S&amp;DSI are not
+                                    applicable because calcium or bicarbonate is zero; all other salts are still
+                                    evaluated.</p>
+                            {% endif %}
+
+                            <h6>Saturation Ratios (IAP / Ksp; silica: concentration / solubility) &mdash; above 1.0 = supersaturated</h6>
+                            <div class="table-responsive mb-2">
+                                <table class="table table-sm table-bordered">
+                                    <thead class="thead-light">
+                                    <tr><th>Salt</th>{% for n in stream_names %}<th>{{ n }}</th>{% endfor %}<th>Status (treated conc.)</th></tr>
+                                    </thead>
+                                    <tbody>
+                                    {% for row in salt_rows %}
+                                        <tr>
+                                            <td>{{ row.label }}</td>
+                                            {% for v in row.values %}<td>{{ v|num:3 }}</td>{% endfor %}
+                                            <td class="{% if row.high %}text-danger font-weight-bold{% else %}text-success{% endif %}">
+                                                {% if row.high %}<i class="fas fa-exclamation-circle"></i> High{% else %}<i class="fas fa-check"></i> Okay{% endif %}
+                                            </td>
+                                        </tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+                            <p class="text-muted small">Treated concentrate: pH {{ proj.conc_ph|floatformat:2 }},
+                                silica solubility {{ proj.idx_conc.SiO2_limit_mgL|floatformat:0 }} mg/L at
+                                {{ analysis.feed_temp_c|floatformat:"-1" }} &deg;C. Ksp values are thermodynamic
+                                (activity basis) at the feed temperature.</p>
+
+                            <h6>Ion Activity Products vs Ksp &mdash; Treated Concentrate</h6>
+                            <div class="table-responsive mb-3">
+                                <table class="table table-sm table-bordered">
+                                    <thead class="thead-light"><tr><th>Salt</th><th>Mineral</th><th>IAP</th><th>Ksp (T)</th></tr></thead>
+                                    <tbody>
+                                    {% for row in iap_rows %}
+                                        <tr><td>{{ row.salt }}</td><td>{{ row.mineral }}</td><td>{{ row.iap }}</td><td>{{ row.ksp }}</td></tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            <h6>Baseline Scaling Potential Before Antiscalant Addition (%)</h6>
+                            <p class="text-muted small">Treated concentrate before antiscalant. LSI / S&amp;DSI shown as
+                                index &times; 100; salts as % above saturation. Green dashes: the safe zone product
+                                selection works to ({{ baseline_chart.safe_label }}).</p>
+                            <canvas id="baselineChart" height="90"></canvas>
+                        </div>
+
+                        <div class="tab-pane fade" id="tab-projectx" role="tabpanel"
+                             aria-labelledby="tab-projectx-tab">
+                            <div class="alert alert-info">
+                                <i class="fas fa-info-circle mr-1"></i>
+                                Theoretical inhibition efficiency of a single product against one salt at a time,
+                                from the heuristic k-factor model. Product limits and multi-salt effects are applied
+                                in the Product Selection tab.
+                            </div>
+                            <div class="form-row align-items-end mb-3">
+                                <div class="form-group col-md-6">
+                                    <label for="px-product">Select Kem Watreat formulation</label>
+                                    <select id="px-product" class="form-control">
+                                        {% for p in grid_products %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+                                    </select>
+                                </div>
+                                <div class="form-group col-md-6">
+                                    <label for="px-dose">Product dose (mg/L on feed flow): <strong id="px-dose-value">5.0</strong></label>
+                                    <input type="range" class="form-control-range" id="px-dose" min="{{ min_dose }}"
+                                           max="{{ max_dose }}" step="0.5" value="5">
+                                </div>
+                            </div>
+                            <div class="table-responsive" style="max-height: 600px; overflow-y: auto;">
+                                <table class="table table-sm table-bordered mb-0">
+                                    <thead class="thead-light" style="position: sticky; top: 0;">
+                                    <tr><th>Raw SI</th>{% for salt in grid_salts %}<th>{{ salt }}</th>{% endfor %}</tr>
+                                    </thead>
+                                    <tbody id="px-grid-body"></tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="tab-pane fade" id="tab-ai" role="tabpanel" aria-labelledby="tab-ai-tab">
+                            <p class="text-muted small">Products are rejected when the treated concentrate exceeds
+                                the product's maximum limits{% if limits_are_placeholders %} (PLACEHOLDER values pending
+                                Chembond data){% endif %}. The required dose is the lowest dose between
+                                {{ min_dose|floatformat:"-1" }} and {{ max_dose|floatformat:"-1" }} mg/L whose product
+                                capacity covers the concentrate. Doses are product, on feed flow.</p>
+                            {% if proj.options %}
+                                <div class="alert alert-success"><i class="fas fa-check-circle mr-1"></i>
+                                    {{ proj.options|length }} viable product(s), ranked by required dose
+                                    (or by cost per m&sup3; once prices are set). Chemical flow is neat product at the
+                                    required dose for {{ analysis.feed_flow_m3_hr|floatformat:"-1" }} m&sup3;/h feed.
+                                    The finalised dose can be adjusted by &plusmn;{{ dose_adjust|floatformat:"-1" }} mg/L
+                                    around the required dose (within {{ min_dose|floatformat:"-1" }}&ndash;{{ max_dose|floatformat:"-1" }}
+                                    mg/L); a dose below the required one is flagged.</div>
+                                <div class="table-responsive">
+                                    <table class="table table-sm table-bordered">
+                                        <thead class="thead-light">
+                                        <tr><th>Product</th><th>Required dose (mg/L)</th>
+                                            <th>Chemical flow (L/h)</th>
+                                            <th>{{ proj.gov_key }} capacity at dose</th>
+                                            {% if any_priced %}<th>Cost (Rs/m&sup3; feed)</th>{% endif %}<th></th></tr>
+                                        </thead>
+                                        <tbody>
+                                        {% for option in proj.options %}
+                                            <tr>
+                                                <td>{{ option.name }}</td>
+                                                <td>{{ option.dose|floatformat:"-1" }}</td>
+                                                <td>{{ option.lph|floatformat:3 }}</td>
+                                                <td>{{ option.capacity|num:2 }}</td>
+                                                {% if any_priced %}<td>{{ option.cost|num:3 }}</td>{% endif %}
+                                                <td>
+                                                    <form method="post" class="form-inline">
+                                                        {% csrf_token %}
+                                                        <input type="hidden" name="action" value="finalize">
+                                                        <input type="hidden" name="product" value="{{ option.product.pk }}">
+                                                        <input type="number" name="dose" step="0.1"
+                                                               min="{{ option.dose_min }}" max="{{ option.dose_max }}"
+                                                               value="{{ option.dose }}"
+                                                               title="Allowed: {{ option.dose_min|floatformat:'-1' }}&ndash;{{ option.dose_max|floatformat:'-1' }} mg/L (required dose &plusmn;{{ dose_adjust|floatformat:'-1' }})"
+                                                               class="form-control form-control-sm mr-2" style="width: 6rem;">
+                                                        <button type="submit" class="btn btn-sm btn-primary">
+                                                            <i class="fas fa-check mr-1"></i> Finalize &amp; Generate Report
+                                                        </button>
+                                                    </form>
+                                                </td>
+                                            </tr>
+                                        {% endfor %}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            {% else %}
+                                <div class="alert alert-danger"><i class="fas fa-exclamation-triangle mr-1"></i>
+                                    No catalogue product is viable for this water up to {{ max_dose|floatformat:"-1" }}
+                                    mg/L (see reasons below). Options: lower recovery, more acid, softening, or a
+                                    custom formulation.
+                                </div>
+                            {% endif %}
+
+                            {% if rejection_rows %}
+                                <details class="mb-3" {% if not proj.options %}open{% endif %}>
+                                    <summary>Rejected products and reasons ({{ rejection_rows|length }})</summary>
+                                    <div class="table-responsive mt-2">
+                                        <table class="table table-sm table-bordered">
+                                            <thead class="thead-light"><tr><th>Product</th><th>Reason</th></tr></thead>
+                                            <tbody>
+                                            {% for r in rejection_rows %}<tr><td>{{ r.name }}</td><td>{{ r.reason }}</td></tr>{% endfor %}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </details>
+                            {% endif %}
+
+                            {% if not proj.options %}
+                                <h6>Custom formulation</h6>
+                                {% if custom_blend_enabled %}
+                                    <form method="post">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="action" value="build_custom_blend">
+                                        {% if custom_blend_form.non_field_errors %}
+                                            <div class="alert alert-danger">{{ custom_blend_form.non_field_errors }}</div>
+                                        {% endif %}
+                                        <div class="form-row">
+                                            <div class="form-group col-md-2">{{ custom_blend_form.pct_terpolymer|as_crispy_field }}</div>
+                                            <div class="form-group col-md-2">{{ custom_blend_form.pct_detmpa|as_crispy_field }}</div>
+                                            <div class="form-group col-md-2">{{ custom_blend_form.pct_pma|as_crispy_field }}</div>
+                                            <div class="form-group col-md-2">{{ custom_blend_form.pct_hedp|as_crispy_field }}</div>
+                                            <div class="form-group col-md-2">{{ custom_blend_form.dose_ppm|as_crispy_field }}</div>
+                                        </div>
+                                        <p class="text-muted small">Total actives must be more than 0% and no more
+                                            than 100%. Enter % active as on the product sheet (HEDP as PO4, DETMPA as
+                                            acid, polymers as % solids). Custom blends use the default limits.</p>
+                                        <button type="submit" class="btn btn-warning">
+                                            <i class="fas fa-flask mr-1"></i> Generate Custom Blend Report
+                                        </button>
+                                    </form>
+                                {% else %}
+                                    <div class="alert alert-info">A custom formulation can be created by an Admin.
+                                        Ask your administrator if this water needs one.</div>
+                                {% endif %}
+                            {% endif %}
+                        </div>
+                    </div>
+                {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+{% endblock %}
+{% block custom-plugins-js %}
+    {% if not proj.errors %}
+    <script src="{% static 'common/js/Chart.min.js' %}"></script>
+    {{ baseline_chart|json_script:"baseline-data" }}
+    <script>
+        // Original "Baseline Scaling Potential" chart (engine v2.2.0 [D2]). Chart.js 2.x: inline plugins go in `plugins`.
+        var base = JSON.parse(document.getElementById('baseline-data').textContent);
+        var baseTop = Math.max.apply(null, base.pct.concat([60]));
+        function scaleColor(v) {   // green -> yellow -> red, as the original colour scale
+            var t = Math.max(0, Math.min(1, v / baseTop)), from, to, u;
+            if (t < 0.5) { from = [46, 204, 113]; to = [241, 196, 15]; u = t / 0.5; }
+            else { from = [241, 196, 15]; to = [231, 76, 60]; u = (t - 0.5) / 0.5; }
+            return 'rgb(' + from.map(function (c, i) { return Math.round(c + (to[i] - c) * u); }).join(',') + ')';
+        }
+        new Chart(document.getElementById('baselineChart').getContext('2d'), {
+            type: 'bar',
+            data: {
+                labels: base.keys,
+                datasets: [
+                    {type: 'line', label: base.safe_label, data: base.safe_pct, showLine: false, fill: false,
+                     pointStyle: 'line', pointRadius: 22, pointHoverRadius: 22, pointBorderWidth: 3,
+                     borderColor: '#2ecc71', backgroundColor: '#2ecc71'},
+                    {label: 'Scaling Potential (%)', data: base.pct, backgroundColor: base.pct.map(scaleColor)}
+                ]
+            },
+            options: {
+                scales: {yAxes: [{ticks: {beginAtZero: true}, scaleLabel: {display: true, labelString: 'Scaling Potential (%)'}}]}
+            },
+            plugins: [{
+                afterDatasetsDraw: function (chart) {   // values above the bars, as in the original
+                    var ctx = chart.ctx, meta = chart.getDatasetMeta(1);
+                    ctx.save();
+                    ctx.font = '10px sans-serif';
+                    ctx.fillStyle = '#333';
+                    ctx.textAlign = 'center';
+                    meta.data.forEach(function (bar, j) {
+                        ctx.fillText(base.pct[j].toFixed(1) + '%', bar._model.x, bar._model.y - 4);
+                    });
+                    ctx.restore();
+                }
+            }]
+        });
+
+        var gridUrl = '{% url "projectionEfficiencyGrid" %}';
+
+        function pxColorFor(val) {
+            if (val >= 80) return 'background-color:#2ecc71;color:#000;';
+            if (val >= 50) return 'background-color:#f1c40f;color:#000;';
+            return 'background-color:#e74c3c;color:#fff;';
+        }
+
+        function renderPxGrid() {
+            var productSelect = document.getElementById('px-product');
+            var doseSlider = document.getElementById('px-dose');
+            if (!productSelect || !doseSlider || !productSelect.value) return;
+            var dose = parseFloat(doseSlider.value);
+            document.getElementById('px-dose-value').textContent = dose.toFixed(1);
+            fetch(gridUrl + '?product=' + encodeURIComponent(productSelect.value) + '&dose=' + dose,
+                {credentials: 'same-origin'})
+                .then(function (r) { return r.json(); })
+                .then(function (grid) {
+                    document.getElementById('px-grid-body').innerHTML = grid.rows.map(function (row) {
+                        return '<tr><td>' + row.raw_si.toFixed(1) + '</td>' + row.values.map(function (v) {
+                            return '<td style="' + pxColorFor(v) + '">' + v.toFixed(1) + '%</td>';
+                        }).join('') + '</tr>';
+                    }).join('');
+                });
+        }
+
+        document.addEventListener('DOMContentLoaded', function () {
+            var tab = document.getElementById('tab-projectx-tab');
+            var productSelect = document.getElementById('px-product');
+            var doseSlider = document.getElementById('px-dose');
+            if (tab && productSelect && doseSlider) {  // grid only loads when its tab is enabled
+                productSelect.addEventListener('change', renderPxGrid);
+                doseSlider.addEventListener('change', renderPxGrid);
+                doseSlider.addEventListener('input', function () {
+                    document.getElementById('px-dose-value').textContent = parseFloat(doseSlider.value).toFixed(1);
+                });
+                renderPxGrid();
+            }
+        });
+    </script>
+    {% endif %}
+{% endblock %}

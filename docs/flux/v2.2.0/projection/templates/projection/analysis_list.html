@@ -1,0 +1,39 @@
+{% extends 'projection/page_layout.html' %}
+{% load django_tables2 %}
+{% block content %}
+    <div class="row">
+        <div class="col-10 offset-1">
+            <div class="card card-fluid">
+                <div class="card-header d-flex align-items-center bg-light">
+                    <div>{{ table.title }} ({{ table.rows|length }})</div>
+                    <div class="card-header-control ml-auto">
+                        <a href="{% url 'projectionCreate' %}" class="btn btn-sm btn-secondary">
+                            <span class="oi oi-plus"></span> New Analysis</a>
+                    </div>
+                </div>
+                <div class="card-body">
+                    {% if filter %}
+                        <form method="get" action="">
+                            <div class="form-row">
+                                <div class="form-group col-lg-3 col-md-3"><label class="small text-muted mb-1" for="{{ filter.form.name.id_for_label }}">{{ filter.form.name.label }}</label>{{ filter.form.name }}</div>
+                                <div class="form-group col-lg-3 col-md-3"><label class="small text-muted mb-1" for="{{ filter.form.site.id_for_label }}">{{ filter.form.site.label }}</label>{{ filter.form.site }}</div>
+                                <div class="form-group col-lg-2 col-md-2"><label class="small text-muted mb-1" for="{{ filter.form.status.id_for_label }}">{{ filter.form.status.label }}</label>{{ filter.form.status }}</div>
+                                <div class="form-group col-lg-3 col-md-3"><label class="small text-muted mb-1" for="{{ filter.form.selected_product.id_for_label }}">{{ filter.form.selected_product.label }}</label>{{ filter.form.selected_product }}</div>
+                                {% if has_filter %}
+                                    <div class="form-group col-lg-1 col-md-1 d-flex align-items-end">
+                                        <a class="btn btn-dark btn-block" href="{% url 'projectionList' %}">
+                                            <i class="oi oi-x"></i></a>
+                                    </div>
+                                {% endif %}
+                                <div class="form-group col-lg-1 col-md-1 d-flex align-items-end">
+                                    <button class="btn btn-primary" type="submit">Filter</button>
+                                </div>
+                            </div>
+                        </form>
+                    {% endif %}
+                    {% render_table table %}
+                </div>
+            </div>
+        </div>
+    </div>
+{% endblock %}

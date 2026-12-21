@@ -1,0 +1,22 @@
+{% extends 'master/index.html' %}
+{% load mainhtmlfilter %}
+{% load static %}
+{% block custom-plugins-styles %}
+{% endblock %}
+{% block page %}
+    <main class="app-main bg-white">
+        <div class="wrapper">
+            <div class="page">
+                <div class="page-inner" style="margin-top: 3.5rem;">
+                    {% block content %}
+                    {% endblock %}
+                </div>
+            </div>
+        </div>
+    </main>
+{% endblock %}
+{% block custom-plugins-js %}
+    <script src="{% cdn 'common/assets/vendor/pace/pace.min.js' %}"></script>
+    <script src="{% cdn 'common/assets/vendor/stacked-menu/stacked-menu.min.js' %}"></script>
+    <script src="{% cdn 'common/assets/vendor/perfect-scrollbar/perfect-scrollbar.min.js' %}"></script>
+{% endblock %}

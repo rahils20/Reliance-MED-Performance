@@ -1,0 +1,325 @@
+{% extends 'projection/page_layout.html' %}
+{% load static %}
+{% load projection_filters %}
+{% block content %}
+    <div class="row">
+        <div class="col-12">
+            {% if messages %}
+                <ul class="messages">
+                    {% for message in messages %}
+                        <li{% if message.tags %} class="text-{{ message.tags }}"{% endif %}>{{ message }}</li>
+                    {% endfor %}
+                </ul>
+            {% endif %}
+            <div class="card card-fluid">
+                <div class="card-header d-flex align-items-center bg-light">
+                    <div><i class="fas fa-file-alt mr-1"></i> Engineering Projection Report</div>
+                    <div class="card-header-control ml-auto">
+                        <a href="{% url 'projectionResults' pk=analysis.pk %}" class="btn btn-sm btn-secondary">
+                            <i class="fas fa-angle-left"></i> Back to Results</a>
+                    </div>
+                </div>
+                <div class="card-body">
+                    {% if analysis.status != 'finalized' %}
+                        <div class="alert alert-warning">Please finalize a product selection on the Results page to
+                            view the Projection Report.</div>
+                    {% elif proj.errors %}
+                        <div class="alert alert-danger">
+                            This analysis has invalid inputs and cannot be reported.
+                            <a href="{% url 'projectionUpdate' pk=analysis.pk %}">Edit Inputs</a>
+                            <ul class="mb-0 mt-2">{% for e in proj.errors %}<li>{{ e }}</li>{% endfor %}</ul>
+                        </div>
+                    {% else %}
+                        <div class="alert alert-success"><i class="fas fa-check-circle mr-1"></i>
+                            Report for <strong>{{ meta.product }}</strong>
+                            at <strong>{{ analysis.selected_dose|floatformat:"-1" }} mg/L</strong> (product, on feed flow)</div>
+
+                        {% if report_outdated %}
+                            <div class="alert alert-warning d-flex align-items-center">
+                                <div><i class="fas fa-exclamation-triangle mr-1"></i>
+                                    The saved Word/PDF files were produced by an older calculation engine
+                                    {% if report.engine_version %}({{ report.engine_version }}){% endif %}.
+                                    This page shows engine {{ engine_version }}. Regenerate the files before sharing.</div>
+                                <form method="post" action="{% url 'projectionResults' pk=analysis.pk %}" class="ml-auto">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="action" value="finalize">
+                                    <input type="hidden" name="product" value="{{ analysis.selected_product.pk }}">
+                                    <input type="hidden" name="dose" value="{{ analysis.selected_dose }}">
+                                    <button type="submit" class="btn btn-sm btn-warning">Regenerate report</button>
+                                </form>
+                            </div>
+                        {% endif %}
+
+                        {% if report %}
+                            <p>
+                                <!-- {% if report.docx_file %}
+                                    <a href="{% url 'projectionReportDownload' pk=analysis.pk fmt='docx' %}" class="btn btn-primary">
+                                        <i class="fas fa-file-word mr-1"></i> Download Word Report</a>
+                                {% endif %} -->
+                                {% if report.pdf_file %}
+                                    <a href="{% url 'projectionReportDownload' pk=analysis.pk fmt='pdf' %}" class="btn btn-outline-primary" target="_blank">
+                                        <i class="fas fa-file-pdf mr-1"></i> Download PDF Report</a>
+                                {% endif %}
+                            </p>
+                        {% endif %}
+
+                        <h6>Executive Summary</h6>
+                        <p>{{ summary }}</p>
+                        {% for w in warnings %}
+                            <div class="alert alert-warning py-2 small"><i class="fas fa-exclamation-triangle mr-1"></i> {{ w }}</div>
+                        {% endfor %}
+                        {% if feal_advisory %}
+                            <div class="alert alert-warning py-2 small">Pre-treatment advisory: feed iron or aluminium
+                                above 0.05 mg/L. Antiscalant and acid do not dissolve oxidised metals; improve
+                                pre-treatment (filtration / coagulation).</div>
+                        {% endif %}
+
+                        <h6>Treatment Specification</h6>
+                        <div class="table-responsive mb-3">
+                            <table class="table table-sm table-bordered">
+                                <tbody>
+                                <tr><th>Date generated</th><td>{{ generated_at_text }}</td></tr>
+                                <tr><th>Engine version</th><td>{{ engine_version }}</td></tr>
+                                <tr><th>Site / analysis</th><td>{{ meta.site|default:"-" }}</td></tr>
+                                <tr><th>Membrane type</th><td>{{ meta.membrane_type }}</td></tr>
+                                <tr><th>Feed flow / temperature</th><td>{{ meta.feed_flow|floatformat:"-2" }} m&sup3;/h / {{ meta.temp_c|floatformat:"-1" }} &deg;C</td></tr>
+                                <tr><th>Recovery / salt rejection</th><td>{{ meta.recovery_pct|floatformat:"-1" }} % / {{ meta.rejection_pct|floatformat:"-1" }} %</td></tr>
+                                <tr><th>Concentration factor</th><td>{{ proj.cf|floatformat:2 }}</td></tr>
+                                <tr><th>Raw / treated feed pH</th><td>{{ meta.feed_ph|floatformat:2 }} / {{ proj.treated_ph|floatformat:2 }}</td></tr>
+                                <tr><th>Acid</th><td>{% if proj.acid_dose_ppm > 0 %}{{ proj.acid }}: {{ proj.acid_dose_ppm|floatformat:2 }} mg/L ({{ acid_lph|floatformat:3 }} L/h){% else %}None{% endif %}</td></tr>
+                                <tr><th>Antiscalant</th><td>{{ meta.product }} at {{ meta.dose|floatformat:"-1" }} mg/L product on feed flow ({{ product_lph|floatformat:3 }} L/h at SG {{ product_sg }})</td></tr>
+                                <tr><th>Governing CaCO3 index</th><td>{{ proj.gov_key }}</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <h6>Thermodynamic Projection (Before vs After)</h6>
+                        <div class="table-responsive mb-2">
+                            <table class="table table-sm table-bordered">
+                                <thead class="thead-light">
+                                <tr><th>Parameter</th><th>{{ comparison.before_label }}</th><th>{{ comparison.after_label }}</th></tr>
+                                </thead>
+                                <tbody>
+                                {% for row in comparison.table %}
+                                    <tr><td>{{ row.parameter }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-muted small">Values for salts (CaSO4, BaSO4, etc.) are the ratio of IAP to the
+                            solubility limit; a ratio above 1.0 indicates a scaling risk without intervention. LSI /
+                            S&amp;DSI are indices; the safe zone after antiscalant is LSI / S&amp;DSI
+                            {{ lsi_safe_limit|floatformat:"-1" }} or below.</p>
+
+                        <h6 class="mt-4"><i class="fas fa-chart-bar mr-1"></i> Scaling Potential Comparative Analysis</h6>
+                        <canvas id="beforeAfterChart" height="95"></canvas>
+
+                        <h6 class="mt-4"><i class="fas fa-weight-hanging mr-1"></i> Daily Precipitate Mass at Risk (kg/day)</h6>
+                        <div class="alert alert-info small">{{ comparison.mass_caption }}</div>
+                        <div class="table-responsive mb-2">
+                            <table class="table table-sm table-bordered">
+                                <thead class="thead-light"><tr><th>Salt</th><th>{{ comparison.before_label }} (kg/day)</th><th>{{ comparison.after_label }} (kg/day)</th></tr></thead>
+                                <tbody>
+                                {% for row in mass_rows %}
+                                    <tr><td>{{ row.salt }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                        <canvas id="massChart" height="90"></canvas>
+
+                        <h6 class="mt-4"><i class="fas fa-chart-line mr-1"></i> Extended Performance Curve Matrix:
+                            {{ meta.product }}</h6>
+                        <canvas id="curveChart" height="120"></canvas>
+                        <details class="mt-2 mb-3">
+                            <summary>View Comprehensive Kinetic Matrix</summary>
+                            <div class="table-responsive mt-2">
+                                <table class="table table-sm table-bordered">
+                                    <thead class="thead-light"><tr><th>Dose (ppm)</th>{% for l in curve_labels %}<th>{{ l }}</th>{% endfor %}</tr></thead>
+                                    <tbody>
+                                    {% for row in curve_rows %}
+                                        <tr><td>{{ row.dose|floatformat:1 }}</td>{% for v in row.values %}<td>{{ v|num:3 }}</td>{% endfor %}</tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </details>
+
+                        <h6 class="mt-4">Concentrate Saturation vs Product Limits</h6>
+                        <div class="table-responsive mb-2">
+                            <table class="table table-sm table-bordered">
+                                <thead class="thead-light">
+                                <tr><th>Parameter</th><th>Concentrate value</th><th>{{ limit_label }}</th><th>Status</th></tr>
+                                </thead>
+                                <tbody>
+                                {% for row in limit_rows %}
+                                    <tr>
+                                        <td>{{ row.parameter }}</td>
+                                        <td>{{ row.value|num:3 }}</td>
+                                        <td>{{ row.limit }}</td>
+                                        <td class="{% if row.ok %}text-success{% else %}text-danger font-weight-bold{% endif %}">
+                                            {% if row.ok %}Within limit{% else %}EXCEEDS{% endif %}</td>
+                                    </tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-muted small">Salt values are saturation ratios (ion activity product /
+                            solubility product); above 1.0 the concentrate is supersaturated and relies on
+                            antiscalant inhibition.{% if limits_are_placeholders %} Product limits are placeholders
+                            pending Chembond test data.{% endif %}</p>
+
+                        <h6 class="mt-4">Annex A &ndash; Water Analysis (mg/L)</h6>
+                        <p class="small">Entered ion balance error: {{ proj.balance_entered.error_pct|floatformat:2 }}%.
+                            Adjustment applied: {{ proj.balance_adjustment }}. CO2 entered
+                            {{ proj.co2_entered|floatformat:1 }} mg/L, calculated {{ proj.co2_calc|floatformat:1 }} mg/L
+                            (calculated value used). Concentrate pH {{ proj.conc_ph|floatformat:2 }}; permeate pH
+                            (calculated) {{ proj.perm_ph|floatformat:2 }}.</p>
+                        <div class="table-responsive mb-3">
+                            <table class="table table-sm table-bordered">
+                                <thead class="thead-light">
+                                <tr><th>Ion</th><th>Entered</th><th>Feed used</th><th>Treated feed</th><th>Permeate</th><th>Concentrate</th></tr>
+                                </thead>
+                                <tbody>
+                                {% for row in ion_rows %}
+                                    <tr>
+                                        <td>{{ row.label }}</td><td>{{ row.entered|num:2 }}</td>
+                                        <td>{{ row.values.0|num:2 }}</td><td>{{ row.values.1|num:2 }}</td>
+                                        <td>{{ row.values.2|num:2 }}</td><td>{{ row.values.4|num:2 }}</td>
+                                    </tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <h6>Annex B &ndash; Assumptions</h6>
+                        <ul class="small">{% for a in assumptions %}<li>{{ a }}</li>{% endfor %}</ul>
+                        <h6>Disclaimer</h6>
+                        <p class="small text-muted">{{ disclaimer }}</p>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+{% endblock %}
+{% block custom-plugins-js %}
+    {% if comparison %}
+    <script src="{% static 'common/js/Chart.min.js' %}"></script>
+    {{ comparison|json_script:"comparison-data" }}
+    <script>
+        // Original report charts (engine v2.2.0 [D2]). Chart.js 2.x: inline plugins go in the top-level `plugins` array.
+        var cmp = JSON.parse(document.getElementById('comparison-data').textContent);
+
+        function lineAt(axis, value, color, dash, label, vertical, labelLeft) {
+            return {
+                afterDraw: function (chart) {
+                    var scale = chart.scales[axis];
+                    if (!scale) return;
+                    var p = scale.getPixelForValue(value), a = chart.chartArea, ctx = chart.ctx;
+                    ctx.save();
+                    ctx.strokeStyle = color;
+                    ctx.setLineDash(dash);
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    if (vertical) { ctx.moveTo(p, a.top); ctx.lineTo(p, a.bottom); }
+                    else { ctx.moveTo(a.left, p); ctx.lineTo(a.right, p); }
+                    ctx.stroke();
+                    if (label) {
+                        ctx.fillStyle = color;
+                        ctx.font = '11px sans-serif';
+                        ctx.textAlign = (vertical || labelLeft) ? 'left' : 'right';
+                        if (vertical) ctx.fillText(label, p + 4, a.top + 12);
+                        else if (labelLeft) ctx.fillText(label, a.left + 4, p - 4);
+                        else ctx.fillText(label, a.right - 4, p - 4);
+                    }
+                    ctx.restore();
+                }
+            };
+        }
+
+        // Values printed above the bars, as in the original charts
+        var valueLabels = {
+            afterDatasetsDraw: function (chart) {
+                var ctx = chart.ctx;
+                ctx.save();
+                ctx.font = '10px sans-serif';
+                ctx.fillStyle = '#333';
+                ctx.textAlign = 'center';
+                chart.data.datasets.forEach(function (ds, i) {
+                    if (!ds.valueText) return;
+                    chart.getDatasetMeta(i).data.forEach(function (bar, j) {
+                        if (ds.data[j] === null) return;
+                        ctx.fillText(ds.valueText(ds.data[j]), bar._model.x, bar._model.y - 4);
+                    });
+                });
+                ctx.restore();
+            }
+        };
+
+        // Safe zone: a green dash on each bar group (LSI / S&DSI 50 %, salts 5 %)
+        function safeZoneDataset(values, label) {
+            return {type: 'line', label: label, data: values, showLine: false, fill: false, pointStyle: 'line',
+                    pointRadius: 22, pointHoverRadius: 22, pointBorderWidth: 3, borderColor: '#2ecc71',
+                    backgroundColor: '#2ecc71'};
+        }
+        function pct(v) { return v.toFixed(0) + '%'; }
+
+        new Chart(document.getElementById('beforeAfterChart').getContext('2d'), {
+            type: 'bar',
+            data: {labels: cmp.keys, datasets: [
+                safeZoneDataset(cmp.safe_pct, cmp.safe_label),
+                {label: cmp.before_label, data: cmp.before_pct, backgroundColor: '#e74c3c', valueText: pct},
+                {label: cmp.after_label, data: cmp.after_pct, backgroundColor: '#3498db', valueText: pct}
+            ]},
+            options: {
+                title: {display: true, text: 'Scaling Intensity Before vs After Treatment (%)', fontSize: 16},
+                scales: {yAxes: [{ticks: {beginAtZero: true}, scaleLabel: {display: true, labelString: 'Scaling Potential (%)'}}]}
+            },
+            plugins: [valueLabels]
+        });
+
+        new Chart(document.getElementById('massChart').getContext('2d'), {
+            type: 'bar',
+            data: {labels: cmp.mass_salts, datasets: [
+                {label: cmp.before_label, data: cmp.mass_before, backgroundColor: '#e67e22',
+                 valueText: function (v) { return v.toFixed(2); }},
+                {label: cmp.after_label, data: cmp.mass_after, backgroundColor: '#27ae60',
+                 valueText: function (v) { return v.toFixed(2); }}
+            ]},
+            options: {
+                title: {display: true, text: 'Worst-Case Precipitate Mass at Risk (kg/day)', fontSize: 16},
+                scales: {yAxes: [{id: 'y-mass', ticks: {beginAtZero: true, suggestedMax: cmp.danger_kg_day * 1.2},
+                                  scaleLabel: {display: true, labelString: 'Mass (kg/day)'}}]}
+            },
+            plugins: [valueLabels, lineAt('y-mass', cmp.danger_kg_day, 'red', [6, 4], 'Dangerous Mass Threshold', false, true)]
+        });
+
+        var palette = {LSI: '#e74c3c', SDSI: '#3498db', CaSO4: '#f1c40f', BaSO4: '#9b59b6', SrSO4: '#1abc9c',
+                       CaF2: '#e67e22', 'Si(OH)4': '#34495e'};
+        new Chart(document.getElementById('curveChart').getContext('2d'), {
+            type: 'line',
+            data: {datasets: cmp.curve.map(function (s) {
+                var color = palette[s.label] || '#555';
+                return {label: s.label, fill: false, borderWidth: 2, pointRadius: 2, lineTension: 0, borderColor: color,
+                        backgroundColor: color,
+                        data: cmp.curve_doses.map(function (d, j) { return {x: d, y: s.values[j]}; })};
+            })},
+            options: {
+                title: {display: true, text: 'Scaling Suppression Projection: ' + cmp.product, fontSize: 16},
+                legend: {position: 'right', title: {display: true, text: 'Mineral Species'}},
+                tooltips: {mode: 'index', intersect: false},
+                scales: {
+                    xAxes: [{id: 'x-dose', type: 'linear', ticks: {min: 0, max: 10, stepSize: 1},
+                             scaleLabel: {display: true, labelString: 'Product Dose (ppm)'}}],
+                    yAxes: [{id: 'y-si', scaleLabel: {display: true, labelString: 'Effective Saturation Index (SI)'}}]
+                }
+            },
+            plugins: [
+                lineAt('y-si', cmp.lsi_safe, 'green', [6, 4], 'Safe Zone - LSI / S&DSI (' + cmp.lsi_safe + ')'),
+                lineAt('y-si', cmp.salt_safe, 'green', [2, 3], 'Safe Zone - salts (' + cmp.salt_safe.toFixed(2) + ')'),
+                lineAt('x-dose', cmp.dose, 'red', [6, 4], 'Selected Dose (' + cmp.dose + ' ppm)', true)
+            ]
+        });
+    </script>
+    {% endif %}
+{% endblock %}

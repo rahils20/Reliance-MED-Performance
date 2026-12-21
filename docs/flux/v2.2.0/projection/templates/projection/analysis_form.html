@@ -1,0 +1,537 @@
+{% extends 'projection/page_layout.html' %}
+{% load crispy_forms_filters %}
+{% block custom-plugins-styles %}
+    {{ form.media.css }}
+    <style>
+        .wizard-steps {
+            list-style: none;
+            display: flex;
+            justify-content: space-between;
+            padding: 0;
+            margin: 0 0 0.5rem;
+        }
+
+        .wizard-steps li {
+            flex: 1;
+            text-align: center;
+            position: relative;
+        }
+
+        .wizard-step-circle {
+            width: 34px;
+            height: 34px;
+            line-height: 34px;
+            border-radius: 50%;
+            display: inline-block;
+            font-weight: 600;
+            transition: background-color .15s ease-in-out, color .15s ease-in-out;
+        }
+
+        .wizard-steps li.wizard-completed {
+            cursor: pointer;
+        }
+
+        .wizard-step-label {
+            font-size: 0.8rem;
+            display: block;
+            margin-top: 2px;
+            color: #6c757d;
+        }
+
+        .wizard-steps li.wizard-active .wizard-step-label {
+            color: #212529;
+            font-weight: 600;
+        }
+
+        .wizard-step {
+            display: none;
+        }
+
+        .wizard-step.wizard-step-visible {
+            display: block;
+        }
+    </style>
+{% endblock %}
+{% block content %}
+    <div class="row">
+        <div class="col-lg-10 offset-lg-1">
+            {% if messages %}
+                <ul class="messages">
+                    {% for message in messages %}
+                        <li{% if message.tags %} class="text-{{ message.tags }}"{% endif %}>{{ message }}</li>
+                    {% endfor %}
+                </ul>
+            {% endif %}
+            <form method="post" id="analysis-form">
+                {% csrf_token %}
+                {% if form.non_field_errors %}
+                    <div class="alert alert-danger">{{ form.non_field_errors }}</div>
+                {% endif %}
+                <div class="card card-fluid">
+                    <div class="card-header d-flex align-items-center bg-light">
+                        <div>RO Projection Engine &mdash; System Configuration</div>
+                        <div class="ml-auto">
+                            <a href="{% url 'projectionList' %}" class="btn btn-sm btn-secondary">
+                                <i class="fas fa-angle-left"></i> Back to List
+                            </a>
+                        </div>
+                    </div>
+                    <div class="card-body border-top">
+                        <ul class="wizard-steps" id="wizardSteps">
+                            <li class="wizard-step-item wizard-active" data-step="1">
+                                <span class="wizard-step-circle bg-primary text-white">1</span>
+                                <span class="wizard-step-label">Operational</span>
+                            </li>
+                            <li class="wizard-step-item" data-step="2">
+                                <span class="wizard-step-circle bg-secondary text-white">2</span>
+                                <span class="wizard-step-label">Pre-Treatment</span>
+                            </li>
+                            <li class="wizard-step-item" data-step="3">
+                                <span class="wizard-step-circle bg-secondary text-white">3</span>
+                                <span class="wizard-step-label">Cations</span>
+                            </li>
+                            <li class="wizard-step-item" data-step="4">
+                                <span class="wizard-step-circle bg-secondary text-white">4</span>
+                                <span class="wizard-step-label">Anions</span>
+                            </li>
+                            <li class="wizard-step-item" data-step="5">
+                                <span class="wizard-step-circle bg-secondary text-white">5</span>
+                                <span class="wizard-step-label">Balance</span>
+                            </li>
+                        </ul>
+                        <div class="progress mb-4" style="height: 4px;">
+                            <div class="progress-bar" id="wizardProgressBar" role="progressbar" style="width: 20%;"></div>
+                        </div>
+
+                        <div class="wizard-step wizard-step-visible" id="wizard-step-1" data-step="1">
+                            <h6 class="text-muted">1. Operational Parameters</h6>
+                            <div class="form-row">
+                                <div class="form-group col-lg-4">{{ form.site|as_crispy_field }}</div>
+                                <div class="form-group col-lg-4">{{ form.name|as_crispy_field }}</div>
+                                <div class="form-group col-lg-4">{{ form.feed_flow_m3_hr|as_crispy_field }}</div>
+                                <div class="form-group col-lg-4">{{ form.feed_temp_c|as_crispy_field }}</div>
+                                <div class="form-group col-lg-4">{{ form.membrane_type|as_crispy_field }}</div>
+                                <div class="form-group col-lg-4">
+                                    {{ form.recovery_pct|as_crispy_field }}
+                                    <small id="recovery-hint" class="form-text text-muted"></small>
+                                </div>
+                                <div class="form-group col-lg-4">{{ form.salt_rejection_pct|as_crispy_field }}</div>
+                            </div>
+                            <div id="swro-warning" class="alert alert-warning small d-none">
+                                <i class="fas fa-exclamation-triangle mr-1"></i> Seawater concentrates exceed the
+                                Davies activity model range; S&amp;DSI governs and results are indicative.
+                            </div>
+                        </div>
+
+                        <div class="wizard-step" id="wizard-step-2" data-step="2">
+                            <h6 class="text-muted">2. Chemical Pre-Treatment (pH &amp; Acid)</h6>
+                            <div class="form-row">
+                                <div class="form-group col-lg-3">{{ form.feed_ph|as_crispy_field }}</div>
+                                <div class="form-group col-lg-3">{{ form.acid_type|as_crispy_field }}</div>
+                                <div class="form-group col-lg-3">{{ form.auto_optimize_acid|as_crispy_field }}</div>
+                                <div class="form-group col-lg-3" id="target-index-group">
+                                    {{ form.target_index|as_crispy_field }}
+                                </div>
+                                <div class="form-group col-lg-3" id="treated-ph-manual-group">
+                                    {{ form.treated_ph_manual|as_crispy_field }}
+                                </div>
+                            </div>
+                            <div id="acid-dose-preview" class="alert alert-success d-none">
+                                <i class="fas fa-tint mr-1"></i> <span id="acid-dose-preview-text"></span>
+                            </div>
+                            <div id="acid-dose-messages" class="alert alert-warning d-none small mb-2"></div>
+                            <p class="text-muted small">Auto-optimize finds the lowest acid dose (down to pH 5.0)
+                                that brings the concentrate LSI (S&amp;DSI above 10,000 mg/L concentrate TDS) to the
+                                target. Manual pH is only used when it is unchecked and cannot be above the raw
+                                feed pH (caustic dosing is not modelled).</p>
+                        </div>
+
+                        <div class="wizard-step" id="wizard-step-3" data-step="3">
+                            <h6 class="text-muted">3. Cations (mg/L)</h6>
+                            <div class="form-row">
+                                <div class="form-group col-lg-2">{{ form.ion_ca|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_mg|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_na|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_k|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_nh4|as_crispy_field }}</div>
+                            </div>
+                            <div class="form-row">
+                                <div class="form-group col-lg-2">{{ form.ion_ba|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_sr|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_fe|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_al|as_crispy_field }}</div>
+                            </div>
+                        </div>
+
+                        <div class="wizard-step" id="wizard-step-4" data-step="4">
+                            <h6 class="text-muted">4. Anions &amp; Neutrals (mg/L)</h6>
+                            <div class="form-row">
+                                <div class="form-group col-lg-2">{{ form.ion_hco3|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_cl|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_so4|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_f|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_no3|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_po4|as_crispy_field }}</div>
+                            </div>
+                            <div class="form-row">
+                                <div class="form-group col-lg-2">{{ form.ion_co3|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_sio2|as_crispy_field }}</div>
+                                <div class="form-group col-lg-2">{{ form.ion_co2|as_crispy_field }}</div>
+                            </div>
+                        </div>
+
+                        <div class="wizard-step" id="wizard-step-5" data-step="5">
+                            <h6 class="text-muted">5. Balance &amp; Scale Adjustments</h6>
+                            <div class="border rounded p-3 mb-3 bg-light" id="water-profile">
+                                <strong>Water Profile Verification (as entered)</strong>
+                                <div class="row mt-2">
+                                    <div class="col-md-3">Cations: <strong id="wp-cations">&ndash;</strong> meq/L</div>
+                                    <div class="col-md-3">Anions: <strong id="wp-anions">&ndash;</strong> meq/L</div>
+                                    <div class="col-md-3"><span id="wp-error">&ndash;</span></div>
+                                    <div class="col-md-3">TDS excl. CO2: <strong id="wp-tds">&ndash;</strong> mg/L</div>
+                                </div>
+                                <div class="small text-muted mt-1">Na/Cl balance adjustment: <span id="wp-adjustment">&ndash;</span></div>
+                            </div>
+                            <div class="form-row">
+                                <div class="form-group col-lg-4">{{ form.auto_balance_na_cl|as_crispy_field }}
+                                    <small id="balance-auto-note" class="form-text text-info d-none">Ticked automatically:
+                                        the entered analysis is more than 5% out of balance.</small></div>
+                                <div class="form-group col-lg-4">{{ form.scale_to_target_tds|as_crispy_field }}</div>
+                                <div class="form-group col-lg-4">{{ form.target_tds_override|as_crispy_field }}</div>
+                            </div>
+                            <button type="button" class="btn btn-outline-primary btn-sm" id="apply-adjustments-btn" disabled>
+                                <i class="fas fa-balance-scale mr-1"></i> Apply adjustments to input fields
+                            </button>
+                            <span id="apply-adjustments-hint" class="small text-muted ml-2"></span>
+                            <div id="apply-adjustments-result" class="alert alert-success small mt-2 mb-0 d-none"></div>
+                            <p class="text-muted small mt-2 mb-0">Tick "Calculate Na/Cl to Balance" and/or "Scale all
+                                ions proportionally to match Target TDS" above, then click the button to copy those
+                                adjustments into the ion fields (steps 3 and 4). "Scale all ions" is then switched
+                                off, because the scaling is already in the fields; the Na/Cl balance has nothing left
+                                to add.</p>
+                        </div>
+                    </div>
+                    <div class="card-footer d-flex align-items-center">
+                        <button type="button" class="btn btn-secondary" id="wizard-prev-btn">
+                            <span class="oi oi-chevron-left"></span> Previous
+                        </button>
+                        <button type="button" class="btn btn-primary ml-auto" id="wizard-next-btn">
+                            Next <span class="oi oi-chevron-right"></span>
+                        </button>
+                        <button type="submit" class="btn btn-primary ml-auto d-none" id="wizard-submit-btn">
+                            <span class="oi oi-check"></span> Save &amp; View Thermodynamic Profile
+                        </button>
+                    </div>
+                </div>
+            </form>
+        </div>
+    </div>
+{% endblock %}
+{% block custom-plugins-js %}
+    {{ form.media.js }}
+    {{ membrane_presets|json_script:"membrane-presets-data" }}
+    <script>
+        var membranePresets = JSON.parse(document.getElementById('membrane-presets-data').textContent);
+
+        function updateMembraneHints() {
+            var membraneType = document.getElementById('id_membrane_type');
+            var hint = document.getElementById('recovery-hint');
+            var swroWarning = document.getElementById('swro-warning');
+            if (!membraneType) return;
+            var preset = membranePresets[membraneType.value];
+            if (hint) hint.textContent = preset ? 'Recommended System Recovery: ' + preset.recovery_text : '';
+            if (swroWarning) swroWarning.classList.toggle('d-none', !(preset && preset.swro));
+        }
+
+        // Changing the membrane type presets recovery and rejection, as in the engine UI. Only on a user
+        // change, so the saved values of an existing analysis are not overwritten when the page opens.
+        function applyMembranePreset() {
+            var preset = membranePresets[document.getElementById('id_membrane_type').value];
+            if (preset) {
+                document.getElementById('id_recovery_pct').value = preset.recovery;
+                document.getElementById('id_salt_rejection_pct').value = preset.rejection;
+            }
+            updateMembraneHints();
+        }
+
+        document.addEventListener('DOMContentLoaded', function () {
+            var membraneType = document.getElementById('id_membrane_type');
+            if (membraneType) {
+                membraneType.addEventListener('change', applyMembranePreset);
+                updateMembraneHints();
+            }
+
+            var autoOptimizeAcid = document.getElementById('id_auto_optimize_acid');
+            var treatedPhManualGroup = document.getElementById('treated-ph-manual-group');
+            var targetIndexGroup = document.getElementById('target-index-group');
+            function updateTreatedPhManualVisibility() {
+                if (!autoOptimizeAcid || !treatedPhManualGroup) return;
+                treatedPhManualGroup.style.display = autoOptimizeAcid.checked ? 'none' : '';
+                if (targetIndexGroup) targetIndexGroup.style.display = autoOptimizeAcid.checked ? '' : 'none';
+            }
+            if (autoOptimizeAcid) {
+                autoOptimizeAcid.addEventListener('change', updateTreatedPhManualVisibility);
+                updateTreatedPhManualVisibility();
+            }
+
+            var acidPreviewBox = document.getElementById('acid-dose-preview');
+            var acidPreviewText = document.getElementById('acid-dose-preview-text');
+            var acidPreviewMessages = document.getElementById('acid-dose-messages');
+
+            function showPreviewMessages(lines) {
+                acidPreviewMessages.textContent = '';
+                (lines || []).forEach(function (line) {
+                    var div = document.createElement('div');
+                    div.textContent = line;
+                    acidPreviewMessages.appendChild(div);
+                });
+                acidPreviewMessages.classList.toggle('d-none', !(lines && lines.length));
+            }
+            var analysisForm = document.getElementById('analysis-form');
+            var csrfInput = analysisForm.querySelector('[name=csrfmiddlewaretoken]');
+            var acidPreviewTimer = null;
+
+            // Water profile verification (as entered) + "Apply adjustments", from the same preview call
+            var applyBtn = document.getElementById('apply-adjustments-btn');
+            var scaleTds = document.getElementById('id_scale_to_target_tds');
+            var targetTds = document.getElementById('id_target_tds_override');
+            var lastBalance = null;
+
+            var balanceBox = document.getElementById('id_auto_balance_na_cl');
+            // New analyses: tick "Calculate Na/Cl to Balance" when the analysis is > 5 % out, as the engine UI does,
+            // unless the user has changed that box themselves.
+            var isNewAnalysis = {{ is_new|yesno:"true,false" }};
+            var balanceTouched = false;
+            if (balanceBox) balanceBox.addEventListener('change', function () {
+                balanceTouched = true;
+                document.getElementById('balance-auto-note').classList.add('d-none');
+            });
+            var applyHint = document.getElementById('apply-adjustments-hint');
+            var applyResult = document.getElementById('apply-adjustments-result');
+
+            function scalingRequested() {
+                return !!(scaleTds && scaleTds.checked && targetTds && parseFloat(targetTds.value) > 0);
+            }
+
+            // The button only makes sense when at least one adjustment is ticked: say so instead of doing nothing.
+            function updateApplyButton() {
+                var balanceWanted = !!(balanceBox && balanceBox.checked);
+                var scaleTicked = !!(scaleTds && scaleTds.checked);
+                applyBtn.disabled = !(balanceWanted || scalingRequested());
+                if (!balanceWanted && !scaleTicked) {
+                    applyHint.textContent = 'Tick "Calculate Na/Cl to Balance" and/or "Scale all ions" above first.';
+                } else if (scaleTicked && !scalingRequested() && !balanceWanted) {
+                    applyHint.textContent = 'Enter a Target TDS above zero first.';
+                } else {
+                    applyHint.textContent = '';
+                }
+            }
+
+            function showBalance(balance) {
+                lastBalance = balance || null;
+                if (!balance) return;
+                if (isNewAnalysis && !balanceTouched && balanceBox && !balanceBox.checked && balance.suggest_balance) {
+                    balanceBox.checked = true;
+                    document.getElementById('balance-auto-note').classList.remove('d-none');
+                    updateApplyButton();
+                    scheduleAcidDosePreview();   // recalculate with the balance applied
+                }
+                document.getElementById('wp-cations').textContent = balance.cations_meq.toFixed(3);
+                document.getElementById('wp-anions').textContent = balance.anions_meq.toFixed(3);
+                document.getElementById('wp-tds').textContent = balance.tds.toFixed(2);
+                document.getElementById('wp-adjustment').textContent = balance.adjustment;
+                var err = Math.abs(balance.error_pct), errBox = document.getElementById('wp-error');
+                errBox.className = err <= 5 ? 'text-success' : (err <= 10 ? 'text-warning' : 'text-danger font-weight-bold');
+                errBox.textContent = 'Entered balance error: ' + balance.error_pct.toFixed(2) + '%' +
+                    (err <= 5 ? ' (OK)' : (err > 10 ? ' — check the lab analysis' : ''));
+                // Target TDS defaults to the entered TDS, as in the engine UI
+                if (targetTds) {
+                    targetTds.placeholder = balance.tds.toFixed(2);
+                    if (scaleTds && scaleTds.checked && !targetTds.value) targetTds.value = balance.tds.toFixed(2);
+                }
+            }
+
+            function applyAdjustments() {
+                if (!lastBalance) {
+                    applyResult.className = 'alert alert-danger small mt-2 mb-0';
+                    applyResult.textContent = 'Could not calculate the adjustments. Check the inputs and try again.';
+                    return;
+                }
+                var scaled = scalingRequested(), changed = 0;
+                Object.keys(lastBalance.adjusted_fields).forEach(function (field) {
+                    var input = document.getElementById('id_' + field);
+                    if (!input) return;
+                    var value = lastBalance.adjusted_fields[field];
+                    if (Math.abs((parseFloat(input.value) || 0) - value) > 0.00005) changed++;
+                    input.value = value;
+                });
+                var parts = [];
+                if (balanceBox && balanceBox.checked) parts.push('Na/Cl balance: ' + lastBalance.adjustment);
+                if (scaled) {
+                    parts.push('all ions scaled to ' + parseFloat(targetTds.value).toFixed(2) + ' mg/L TDS');
+                    scaleTds.checked = false;  // the scaling is now in the fields
+                }
+                applyResult.className = 'alert alert-success small mt-2 mb-0';
+                applyResult.textContent = changed
+                    ? 'Applied to the ion fields (' + changed + ' changed) — ' + parts.join('; ') + '. Review steps 3 and 4, then save.'
+                    : 'Nothing to change: the entered analysis already matches (' + parts.join('; ') + ').';
+                updateApplyButton();
+                fetchAcidDosePreview();  // refresh the verification box with the new values
+            }
+
+            applyBtn.addEventListener('click', function () {
+                // Recalculate first, so a box ticked a moment ago is included
+                if (acidPreviewTimer) clearTimeout(acidPreviewTimer);
+                applyBtn.disabled = true;
+                fetchAcidDosePreview().then(applyAdjustments, applyAdjustments);
+            });
+            [balanceBox, scaleTds, targetTds].forEach(function (el) {
+                if (el) {
+                    el.addEventListener('change', updateApplyButton);
+                    el.addEventListener('input', updateApplyButton);
+                }
+            });
+            updateApplyButton();
+
+            function fetchAcidDosePreview() {
+                var formData = new FormData(analysisForm);
+                return fetch('{% url "projectionAcidDosePreview" %}', {
+                    method: 'POST',
+                    headers: {'X-CSRFToken': csrfInput ? csrfInput.value : ''},
+                    body: formData,
+                })
+                    .then(function (response) { return response.json().then(function (data) {
+                        return {ok: response.ok, data: data};
+                    }); })
+                    .then(function (result) {
+                        showBalance(result.data.balance);
+                        if (!result.ok) {
+                            acidPreviewBox.classList.add('d-none');
+                            showPreviewMessages(result.data.errors);
+                            return;
+                        }
+                        showPreviewMessages(result.data.warnings);
+                        if (!(result.data.acid_dose_ppm > 0)) {
+                            acidPreviewBox.classList.add('d-none');
+                            return;
+                        }
+                        acidPreviewText.textContent = 'Required acid dose (' + result.data.acid + '): ' +
+                            result.data.acid_dose_ppm.toFixed(2) + ' mg/L — Treated feed pH: ' +
+                            result.data.treated_ph.toFixed(2);
+                        acidPreviewBox.classList.remove('d-none');
+                    })
+                    .catch(function () {
+                        acidPreviewBox.classList.add('d-none');
+                        showPreviewMessages([]);
+                        showBalance(null);
+                    });
+            }
+
+            function scheduleAcidDosePreview() {
+                if (acidPreviewTimer) clearTimeout(acidPreviewTimer);
+                acidPreviewTimer = setTimeout(fetchAcidDosePreview, 400);
+            }
+
+            analysisForm.addEventListener('input', scheduleAcidDosePreview);
+            analysisForm.addEventListener('change', scheduleAcidDosePreview);
+            scheduleAcidDosePreview();
+
+            var TOTAL_STEPS = 5;
+            var currentStep = 1;
+            var highestUnlockedStep = 1;
+
+            var stepPanels = {};
+            for (var i = 1; i <= TOTAL_STEPS; i++) {
+                stepPanels[i] = document.getElementById('wizard-step-' + i);
+            }
+            var stepItems = Array.prototype.slice.call(document.querySelectorAll('.wizard-step-item'));
+            var progressBar = document.getElementById('wizardProgressBar');
+            var prevBtn = document.getElementById('wizard-prev-btn');
+            var nextBtn = document.getElementById('wizard-next-btn');
+            var submitBtn = document.getElementById('wizard-submit-btn');
+
+            function setCircleState(item, state) {
+                var circle = item.querySelector('.wizard-step-circle');
+                circle.classList.remove('bg-primary', 'bg-secondary', 'bg-success');
+                item.classList.remove('wizard-active', 'wizard-completed');
+                if (state === 'active') {
+                    circle.classList.add('bg-primary');
+                    item.classList.add('wizard-active');
+                } else if (state === 'completed') {
+                    circle.classList.add('bg-success');
+                    item.classList.add('wizard-completed');
+                } else {
+                    circle.classList.add('bg-secondary');
+                }
+            }
+
+            function renderStepIndicator() {
+                stepItems.forEach(function (item) {
+                    var step = parseInt(item.getAttribute('data-step'), 10);
+                    if (step === currentStep) {
+                        setCircleState(item, 'active');
+                    } else if (step <= highestUnlockedStep) {
+                        setCircleState(item, 'completed');
+                    } else {
+                        setCircleState(item, 'upcoming');
+                    }
+                });
+            }
+
+            function showStep(step) {
+                for (var i = 1; i <= TOTAL_STEPS; i++) {
+                    stepPanels[i].classList.toggle('wizard-step-visible', i === step);
+                }
+                currentStep = step;
+                if (step > highestUnlockedStep) highestUnlockedStep = step;
+
+                progressBar.style.width = ((step / TOTAL_STEPS) * 100) + '%';
+                prevBtn.classList.toggle('d-none', step === 1);
+                nextBtn.classList.toggle('d-none', step === TOTAL_STEPS);
+                submitBtn.classList.toggle('d-none', step !== TOTAL_STEPS);
+
+                renderStepIndicator();
+            }
+
+            function validateStep(step) {
+                var panel = stepPanels[step];
+                var controls = panel.querySelectorAll('input, select, textarea');
+                for (var i = 0; i < controls.length; i++) {
+                    if (!controls[i].checkValidity()) {
+                        controls[i].reportValidity();
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            prevBtn.addEventListener('click', function () {
+                if (currentStep > 1) showStep(currentStep - 1);
+            });
+
+            nextBtn.addEventListener('click', function () {
+                if (!validateStep(currentStep)) return;
+                if (currentStep < TOTAL_STEPS) showStep(currentStep + 1);
+            });
+
+            stepItems.forEach(function (item) {
+                item.addEventListener('click', function () {
+                    var step = parseInt(item.getAttribute('data-step'), 10);
+                    if (step <= highestUnlockedStep) showStep(step);
+                });
+            });
+
+            // If the server round-tripped with validation errors, every step is already
+            // filled in once, so unlock the whole wizard and jump straight to the problem.
+            var firstInvalidField = document.querySelector('#analysis-form .is-invalid');
+            if (firstInvalidField) {
+                var invalidPanel = firstInvalidField.closest('.wizard-step');
+                var invalidStep = invalidPanel ? parseInt(invalidPanel.getAttribute('data-step'), 10) : 1;
+                highestUnlockedStep = TOTAL_STEPS;
+                showStep(invalidStep);
+            } else {
+                showStep(1);
+            }
+        });
+    </script>
+{% endblock %}

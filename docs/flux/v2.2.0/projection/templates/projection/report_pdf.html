@@ -1,0 +1,120 @@
+{% load projection_filters %}<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <style>
+        @page { size: A4; margin: 2cm 1.5cm 1.5cm 1.5cm; }
+        body { font-family: -apple-system, Arial, "Helvetica Neue", Helvetica, sans-serif; color: #222; font-size: 11px; }
+        h1 { text-align: center; font-size: 20px; margin-bottom: 0; }
+        h2 { text-align: center; font-size: 14px; color: #555; margin-top: 4px; }
+        h3 { font-size: 13px; border-bottom: 1px solid #ccc; padding-bottom: 4px; margin-top: 20px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+        th, td { border: 1px solid #ccc; padding: 3px 5px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        .spec th { width: 35%; }
+        .note { font-size: 10px; color: #666; }
+        .warn { background: #fff7e6; border: 1px solid #f0c36d; padding: 4px 6px; margin-top: 4px; }
+        .exceeds { color: #b00020; font-weight: bold; }
+        .chart-img { width: 100%; margin-top: 8px; }
+        h3 { page-break-after: avoid; }
+        .chart-img, table { page-break-inside: avoid; }
+    </style>
+</head>
+<body>
+<h1>CHEMBOND WATER TECHNOLOGIES</h1>
+<h2>RO SYSTEM PROJECTION &amp; TREATMENT PROPOSAL</h2>
+
+<h3>Executive Summary</h3>
+<p>{{ summary }}</p>
+{% for w in warnings %}<div class="warn">Note: {{ w }}</div>{% endfor %}
+{% if feal_advisory %}
+    <div class="warn">Pre-treatment advisory: feed iron or aluminium above 0.05 mg/L. Antiscalant and acid do not
+        dissolve oxidised metals; improve pre-treatment (filtration / coagulation).</div>
+{% endif %}
+
+<h3>Treatment Specification</h3>
+<table class="spec">
+    <tr><th>Date generated</th><td>{{ generated_at_text }}</td></tr>
+    <tr><th>Engine version</th><td>{{ engine_version }}</td></tr>
+    <tr><th>Site / analysis</th><td>{{ meta.site|default:"-" }}</td></tr>
+    <tr><th>Membrane type</th><td>{{ meta.membrane_type }}</td></tr>
+    <tr><th>Feed flow / temperature</th><td>{{ meta.feed_flow|floatformat:"-2" }} m3/h / {{ meta.temp_c|floatformat:"-1" }} C</td></tr>
+    <tr><th>Recovery / salt rejection</th><td>{{ meta.recovery_pct|floatformat:"-1" }} % / {{ meta.rejection_pct|floatformat:"-1" }} %</td></tr>
+    <tr><th>Concentration factor</th><td>{{ proj.cf|floatformat:2 }}</td></tr>
+    <tr><th>Raw / treated feed pH</th><td>{{ meta.feed_ph|floatformat:2 }} / {{ proj.treated_ph|floatformat:2 }}</td></tr>
+    <tr><th>Acid</th><td>{% if proj.acid_dose_ppm > 0 %}{{ proj.acid }}: {{ proj.acid_dose_ppm|floatformat:2 }} mg/L ({{ acid_lph|floatformat:3 }} L/h){% else %}None{% endif %}</td></tr>
+    <tr><th>Antiscalant</th><td>{{ product_name }} at {{ dose|floatformat:"-1" }} mg/L product on feed flow ({{ product_lph|floatformat:3 }} L/h at SG {{ product_sg }})</td></tr>
+    <tr><th>Governing CaCO3 index</th><td>{{ proj.gov_key }}</td></tr>
+</table>
+
+<h3>Thermodynamic Projection (Before vs After)</h3>
+<table>
+    <thead><tr><th>Parameter</th><th>{{ comparison.before_label }}</th><th>{{ comparison.after_label }}</th></tr></thead>
+    <tbody>
+    {% for row in comparison.table %}
+        <tr><td>{{ row.parameter }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+<p class="note">Values for salts (CaSO4, BaSO4, etc.) are the ratio of IAP to the solubility limit; a ratio above 1.0
+    indicates a scaling risk without intervention. LSI / S&amp;DSI are indices; the safe zone after antiscalant is
+    LSI / S&amp;DSI {{ lsi_safe_limit|floatformat:"-1" }} or below.</p>
+
+<h3>Scaling Potential Comparative Analysis</h3>
+{% if before_after_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ before_after_chart_b64 }}" alt="Scaling Intensity Before vs After Treatment">{% endif %}
+
+<h3>Daily Precipitate Mass at Risk (kg/day)</h3>
+<p class="note">{{ comparison.mass_caption }}</p>
+<table>
+    <thead><tr><th>Salt</th><th>{{ comparison.before_label }} (kg/day)</th><th>{{ comparison.after_label }} (kg/day)</th></tr></thead>
+    <tbody>
+    {% for row in mass_rows %}
+        <tr><td>{{ row.salt }}</td><td>{{ row.before|num:3 }}</td><td>{{ row.after|num:3 }}</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+{% if mass_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ mass_chart_b64 }}" alt="Worst-Case Precipitate Mass at Risk">{% endif %}
+
+<h3>Extended Performance Curve Matrix: {{ product_name }}</h3>
+{% if curve_chart_b64 %}<img class="chart-img" src="data:image/png;base64,{{ curve_chart_b64 }}" alt="Scaling Suppression Projection">{% endif %}
+
+<h3>Concentrate Saturation vs Product Limits</h3>
+<table>
+    <thead><tr><th>Parameter</th><th>Concentrate value</th><th>{{ limit_label }}</th><th>Status</th></tr></thead>
+    <tbody>
+    {% for row in limit_rows %}
+        <tr>
+            <td>{{ row.parameter }}</td><td>{{ row.value|num:3 }}</td><td>{{ row.limit }}</td>
+            <td{% if not row.ok %} class="exceeds"{% endif %}>{% if row.ok %}Within limit{% else %}EXCEEDS{% endif %}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+<p class="note">Salt values are saturation ratios (ion activity product / solubility product); above 1.0 the
+    concentrate is supersaturated and relies on antiscalant inhibition.{% if limits_are_placeholders %} Product
+    limits are placeholders pending Chembond test data.{% endif %}</p>
+
+<h3>Annex A - Water Analysis (mg/L)</h3>
+<p>Entered ion balance error: {{ proj.balance_entered.error_pct|floatformat:2 }}%. Adjustment applied:
+    {{ proj.balance_adjustment }}. CO2 entered {{ proj.co2_entered|floatformat:1 }} mg/L, calculated
+    {{ proj.co2_calc|floatformat:1 }} mg/L (calculated value used). Concentrate pH {{ proj.conc_ph|floatformat:2 }};
+    permeate pH (calculated) {{ proj.perm_ph|floatformat:2 }}.</p>
+<table>
+    <thead><tr><th>Ion</th><th>Entered</th><th>Feed used</th><th>Treated feed</th><th>Permeate</th><th>Concentrate</th></tr></thead>
+    <tbody>
+    {% for row in ion_rows %}
+        <tr>
+            <td>{{ row.label }}</td><td>{{ row.entered|num:2 }}</td><td>{{ row.values.0|num:2 }}</td>
+            <td>{{ row.values.1|num:2 }}</td><td>{{ row.values.2|num:2 }}</td><td>{{ row.values.4|num:2 }}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+
+<h3>Annex B - Assumptions</h3>
+<ul>{% for a in assumptions %}<li>{{ a }}</li>{% endfor %}</ul>
+
+<h3>Disclaimer</h3>
+<p>{{ disclaimer }}</p>
+</body>
+</html>
