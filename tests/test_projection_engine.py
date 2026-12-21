@@ -188,7 +188,9 @@ def test_polymer_only_products_stay_weak_on_caco3():  # [C3]
 def test_homopolymer_wins_pure_gypsum_low_lsi_water():  # [C3]
     w = pe.balance_ions({**DEF, 'Ca': 300, 'SO4': 900, 'HCO3': 15, 'Cl': 400, 'Na': 300})[0]
     p = pe.run_projection(w, 10, 25, 75, 99.0, 6.8, 6.0)
-    assert p["successes"][0]["Product"] == "Kem Watreat R 824"
+    top = {r["Product"]: r["Required Dose (ppm)"] for r in p["successes"][:3]}
+    assert top.get("Kem Watreat R 824", 99) <= 3.0      # homopolymer stays a front-runner on gypsum water
+    # (v2.2.0 [D9]: this water's barite, 11x, now needs 3.0 mg/L of R 824, so R 170 leads at 2.5 mg/L)
 
 
 def test_calcium_tolerance_order():  # [C3]
@@ -334,3 +336,34 @@ def test_report_charts_and_word_report():  # [D2]
         assert heading in text
     assert "placeholder" not in text.lower()
     assert len(d.inline_shapes) == 3
+
+
+def test_barite_celestite_fluorite_have_a_dose_response():  # [D9]
+    rec = pe.FORMULATIONS["Kem Watreat R 6863"]
+    caps = [pe.product_capacity("Kem Watreat R 6863", rec, "BaSO4", d) for d in (0, 1, 2, 4, 8)]
+    assert caps == sorted(caps) and caps[1] < caps[-1]                      # rises with dose ...
+    assert 10 ** caps[-1] <= pe.PRODUCT_LIMITS["Kem Watreat R 6863"]["BaSO4"]  # ... up to the product limit
+    for name, recipe in pe.FORMULATIONS.items():                             # every product reaches 90 % of its
+        lim = math.log10(pe.PRODUCT_LIMITS[name]["BaSO4"])                   # barite limit within the dose range
+        assert pe.product_capacity(name, recipe, "BaSO4", pe.MAX_DOSE_PPM) >= 0.9 * lim
+
+
+def test_barium_rich_softened_water_needs_a_real_dose():  # [D9] was 1 mg/L for every product in v2.1
+    w = pe.balance_ions({**DEF, 'Ca': 0, 'Mg': 0.5, 'Ba': 0.15, 'Sr': 3.0, 'HCO3': 200, 'SO4': 400, 'Cl': 400})[0]
+    p = pe.run_projection(w, 10, 25, 75, 99.0, 7.5)
+    doses = [r["Required Dose (ppm)"] for r in p["successes"]]
+    assert min(doses) >= 3.0
+    c = pe.treatment_comparison(p, p["successes"][0]["Product"], pe.FORMULATIONS[p["successes"][0]["Product"]], 2.0)
+    ba = next(s["values"] for s in c["curve"] if s["label"] == "BaSO4")
+    assert ba[0] > ba[2] > ba[4] > 0                 # smooth fall with dose, not a step
+    assert c["lsi_safe"] is None                     # no LSI in this water: no LSI safe-zone line
+
+
+def test_negative_index_is_shown_as_zero():  # [D10]
+    soft = pe.balance_ions({**DEF, 'Ca': 10, 'Mg': 3, 'HCO3': 30, 'SO4': 20, 'Cl': 60, 'Na': 40, 'Ba': 0, 'Sr': 0, 'F': 0})[0]
+    p = pe.run_projection(soft, 10, 25, 75, 99.0, 7.0, auto_balance=False)
+    assert p["idx_conc"]["LSI"] < 0                  # the calculation keeps the sign
+    name, dose = p["successes"][0]["Product"], p["successes"][0]["Required Dose (ppm)"]
+    c = pe.treatment_comparison(p, name, pe.FORMULATIONS[name], dose)
+    assert c["table"][0]["before"] == 0.0 and c["table"][0]["after"] == 0.0
+    assert all(v >= 0 for s in c["curve"] for v in s["values"] if v is not None)
