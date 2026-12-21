@@ -32,6 +32,10 @@ v2.2.0 changes (go-live review of 21 Dec 2026):
        is checked in product selection and drawn on the curve (smooth, no step at 1 mg/L).
   [D10] Negative LSI / S&DSI (water below saturation) is shown as 0 = no scaling tendency in reports, tables and
        charts; the LSI safe-zone line is drawn only when the water has an LSI.
+  [D11] Bar charts readable for every water: calcium carbonate and the other salts in two panels with their own
+       tidy scale, the safe zone as a green band, a dominant bar cut with its value printed, risk colours.
+  [D12] Scaling suppression curve: the original k-factor decay (diminishing returns), bounded by the product limit
+       and reaching the safe level at the required dose; 0-8 mg/L; governing index and supersaturated salts only.
 
 v2.1.0 changes (review of 17 Dec 2026, verified against PHREEQC before release):
   [C1] Carbonate chemistry uses activity coefficients and ion pairing: dissolved CO2, acid dose and
@@ -1134,7 +1138,7 @@ COMPARISON_KEYS = ["LSI", "SDSI", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4"]
 _RATIO_KEYS = {"CaSO4": "Ratio_CaSO4", "BaSO4": "Ratio_BaSO4", "SrSO4": "Ratio_SrSO4", "CaF2": "Ratio_CaF2",
                "Si(OH)4": "Ratio_SiOH4"}
 MASS_SALTS = ["CaCO3", "CaSO4", "BaSO4", "SrSO4", "CaF2", "Si(OH)4"]
-CURVE_DOSES = [i * 0.5 for i in range(21)]          # 0-10 mg/L, as the original performance curve
+CURVE_DOSES = [i * DOSE_STEP_PPM for i in range(int(round(MAX_DOSE_PPM / DOSE_STEP_PPM)) + 1)]   # 0-8 mg/L  [D12]
 MASS_CAPTION = ("This graph evaluates the stoichiometry of the limiting reactants and the feed flow rate to determine the "
                 "physical worst-case mass (kg/day) that could deposit in the membrane array. Values mapped to 0.0 "
                 "indicate the antiscalant extended the induction time beyond the operational residence time of the vessel.")
@@ -1177,17 +1181,21 @@ def safe_zone_pct(key):
 
 
 def effective_index(proj, product, recipe, key, dose):
-    """Concentrate index left after `dose` mg/L of the product (the original "Effective Saturation Index"), on the
-    same basis as product selection: the bounded product capacity gained at this dose is subtracted  [C2][D9].
+    """Concentrate index left after `dose` mg/L of the product (the original "Effective Saturation Index")  [D12].
+    The original k-factor decay, SI x exp(-K / sqrt(SI)), with K the decay constant that gives the product's bounded
+    capacity at this dose (product_capacity). Diminishing returns: the first mg/L does the most, and the curve levels
+    off as the product approaches its maximum limit. It reaches the safe level (LSI / S&DSI 0.5, salts 0.021)
+    exactly where the product's capacity equals this water's index, i.e. at the dose product selection requires.
     Undersaturated values are returned as is."""
     ic = proj["idx_conc"]
     v = _index_si(ic, key)
     if v is None or v <= 0:
         return v
     ca, ph = proj["conc_ions"].get('Ca', 0.0), ic["_pH"]
-    held = (product_capacity(product, recipe, key, dose, ca, ph)
-            - product_capacity(product, recipe, key, 0.0, ca, ph))
-    return max(0.0, v - held)
+    thr = LSI_SAFE_LIMIT if key in ("LSI", "SDSI") else SALT_SAFE_SI
+    cap = product_capacity(product, recipe, key, dose, ca, ph)
+    k = math.sqrt(cap) * math.log(cap / thr) if cap > thr else 0.0
+    return v * math.exp(-k / math.sqrt(v))
 
 
 PANEL_TITLES = {"index": "Calcium carbonate (LSI / S&DSI x 100)", "salts": "Other salts (% above saturation)"}
@@ -1283,7 +1291,8 @@ def treatment_comparison(proj, product, recipe, dose):
             continue
         a = after.get(key) if key in after else effective_index(proj, product, recipe, key, dose)
         m_after.append(m_treated[s] * max(0.0, (a or 0.0) - safe) / t_si)   # uncontrolled share above the accepted level
-    curve_keys = [k for k in keys if _index_si(ic, k) is not None]
+    # curve: the governing CaCO3 index and the salts that are supersaturated (nothing to suppress otherwise)  [D12]
+    curve_keys = [k for k in keys if (k == gov or k not in ("LSI", "SDSI")) and (_index_si(ic, k) or 0) > 0]
     before_pct = [round(scaling_pct(k, before[k]), 2) for k in keys]
     after_pct = [round(scaling_pct(k, after[k]), 2) for k in keys]
     panels = split_panels(keys, {"before": before_pct, "after": after_pct})
@@ -1322,6 +1331,8 @@ ASSUMPTIONS = [
     "Before Treatment = concentrate without acid or antiscalant. Safe zone = the level product selection accepts after "
     "antiscalant: LSI / S&DSI 0.5; other salts saturation ratio 1.05. A negative LSI / S&DSI (water below saturation) is "
     "shown as 0 = no scaling tendency.",
+    "Scaling suppression curve: effective saturation index = SI x exp(-K / sqrt(SI)) (k-factor model), with K set by the "
+    "product's capacity at each dose; it reaches the safe level at the dose product selection requires.",
     "Precipitable mass is a worst-case equilibrium estimate; inhibition keeps salts in solution rather than removing them.",
     "Not valid for concentrate ionic strength above 0.5 M (seawater) without a Pitzer model.",
 ]
@@ -1448,12 +1459,12 @@ def _chart_png(kind, proj, comparison=None):
                   "SrSO4": "#1abc9c", "CaF2": "#e67e22", "Si(OH)4": "#34495e"}
         for s in c["curve"]:
             ax.plot(c["curve_doses"], [v if v is not None else float("nan") for v in s["values"]],
-                    color=colors.get(s["label"], "#555"), lw=1.8, marker="o", ms=2.5, label=s["label"])
+                    color=colors.get(s["label"], "#555"), lw=2.0, marker="o", ms=2.5, label=s["label"])
         handles, labels = ax.get_legend_handles_labels()
         if c["lsi_safe"] is not None:
             ax.axhline(c["lsi_safe"], color="green", ls="--", lw=1.3)
             handles.append(Line2D([0], [0], color="green", ls="--"))
-            labels.append(f"Safe Zone - LSI / S&DSI ({c['lsi_safe']:g})")
+            labels.append(f"Safe Zone - {proj['gov_key']} ({c['lsi_safe']:g})")
         ax.axhline(c["salt_safe"], color="green", ls=":", lw=1.3)
         ax.axvline(c["dose"], color="red", ls="--", lw=1.3)
         handles += [Line2D([0], [0], color="green", ls=":"), Line2D([0], [0], color="red", ls="--")]
@@ -1461,6 +1472,8 @@ def _chart_png(kind, proj, comparison=None):
         ax.legend(handles, labels, title="Mineral Species", fontsize=7, title_fontsize=7.5, frameon=False,
                   loc="upper left", bbox_to_anchor=(1.01, 1.0))
         ax.set_title(f"Scaling Suppression Projection: {c['product']}", fontsize=11)
+        ax.set_xlim(0, c["curve_doses"][-1] + 0.4)          # room for a selected-dose line at the maximum
+        ax.set_ylim(bottom=0)
         ax.set_xlabel("Product Dose (ppm)")
         ax.set_ylabel("Effective Saturation Index (SI)")
         _style(ax)

@@ -356,16 +356,19 @@
                 legend: {position: 'right', title: {display: true, text: 'Mineral Species'}},
                 tooltips: {mode: 'index', intersect: false},
                 scales: {
-                    xAxes: [{id: 'x-dose', type: 'linear', ticks: {min: 0, max: 10, stepSize: 1},
+                    xAxes: [{id: 'x-dose', type: 'linear',
+                             ticks: {min: 0, max: cmp.curve_doses[cmp.curve_doses.length - 1] + 0.4, stepSize: 1,
+                                     callback: function (v) { return v % 1 === 0 ? v : ''; }},
                              scaleLabel: {display: true, labelString: 'Product Dose (ppm)'}}],
-                    yAxes: [{id: 'y-si', scaleLabel: {display: true, labelString: 'Effective Saturation Index (SI)'}}]
+                    yAxes: [{id: 'y-si', ticks: {beginAtZero: true},
+                             scaleLabel: {display: true, labelString: 'Effective Saturation Index (SI)'}}]
                 }
             },
             plugins: [
                 lineAt('y-si', cmp.salt_safe, 'green', [2, 3], 'Safe Zone - salts (' + cmp.salt_safe.toFixed(2) + ')'),
                 lineAt('x-dose', cmp.dose, 'red', [6, 4], 'Selected Dose (' + cmp.dose + ' ppm)', true)
             ].concat(cmp.lsi_safe === null ? [] :   // no LSI in this water: no LSI safe-zone line
-                     [lineAt('y-si', cmp.lsi_safe, 'green', [6, 4], 'Safe Zone - LSI / S&DSI (' + cmp.lsi_safe + ')')])
+                     [lineAt('y-si', cmp.lsi_safe, 'green', [6, 4], 'Safe Zone - ' + cmp.curve[0].label + ' (' + cmp.lsi_safe + ')')])
         });
     </script>
     {% endif %}

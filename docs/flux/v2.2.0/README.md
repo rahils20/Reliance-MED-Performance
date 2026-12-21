@@ -28,7 +28,8 @@ blends are kept as they are.
 | 10 | Engine: H2SO4 gypsum warning in manual mode too; carbonate-only alkalinity handled; LSI includes CO3; very salty water gives a message instead of a server error; "placeholder" wording removed; product SG per product | engine |
 | 11 | Barite, celestite and fluorite now have a dose response (smooth curve; checked in product selection). This changes the recommendations of change-guide waters E and N only (Part D updated in the tests) | engine, `tests/test_engine.py` |
 | 12 | Negative LSI / S&DSI shown as 0 (= no scaling tendency) on all screens and reports | engine, `services/projection.py` |
-| 13 | Tests: `tests/test_engine.py` in the zip had a merge error (a syntax error, so its tests never ran). It is rewritten, keeping every check, with tests added for the changes above | `tests/test_engine.py`, `tests/test_views.py` |
+| 13 | Scaling Suppression curve: diminishing-returns shape (the original k-factor decay, capped at the product limit), reaching the safe line at the required dose; dose axis 0–8 mg/L; governing index and only the salts that need controlling | engine, `templates/projection/analysis_detail.html` |
+| 14 | Tests: `tests/test_engine.py` in the zip had a merge error (a syntax error, so its tests never ran). It is rewritten, keeping every check, with tests added for the changes above | `tests/test_engine.py`, `tests/test_views.py` |
 
 ## How it was checked
 

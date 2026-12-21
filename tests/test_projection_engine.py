@@ -367,3 +367,26 @@ def test_negative_index_is_shown_as_zero():  # [D10]
     c = pe.treatment_comparison(p, name, pe.FORMULATIONS[name], dose)
     assert c["table"][0]["before"] == 0.0 and c["table"][0]["after"] == 0.0
     assert all(v >= 0 for s in c["curve"] for v in s["values"] if v is not None)
+
+
+@pytest.mark.parametrize("water, args", [
+    ({}, (10, 25, 75, 99.0, 7.5)),
+    ({'Ca': 200, 'HCO3': 400, 'SO4': 300, 'Ba': 0.1, 'Sr': 2.0, 'SiO2': 30, 'Cl': 400}, (10, 30, 80, 99.0, 7.8)),
+    ({'Ca': 300, 'SO4': 900, 'HCO3': 15, 'Cl': 400, 'Na': 300}, (10, 25, 75, 99.0, 6.8)),
+])
+def test_suppression_curve_diminishing_and_safe_at_required_dose(water, args):  # [D12]
+    p = pe.run_projection(pe.balance_ions({**DEF, **water})[0], *args)
+    for s in p["successes"]:
+        name, req = s["Product"], s["Required Dose (ppm)"]
+        c = pe.treatment_comparison(p, name, pe.FORMULATIONS[name], req)
+        assert c["curve_doses"][0] == 0 and c["curve_doses"][-1] == pe.MAX_DOSE_PPM
+        labels = [x["label"] for x in c["curve"]]
+        assert not ({"LSI", "SDSI"} - {p["gov_key"]}) & set(labels)          # governing index only
+        for x in c["curve"]:
+            v = x["values"]
+            assert all(a >= b - 1e-9 for a, b in zip(v, v[1:]))              # falls with dose
+            first, last = v[0] - v[2], v[-3] - v[-1]                          # first 1 mg/L vs last 1 mg/L
+            assert first >= last - 1e-9                                       # diminishing returns
+            safe = pe.LSI_SAFE_LIMIT if x["label"] in ("LSI", "SDSI") else pe.SALT_SAFE_SI
+            at_req = v[c["curve_doses"].index(req)]
+            assert at_req <= safe + 0.01 or x["label"] == "Si(OH)4"           # silica: small accepted residual
