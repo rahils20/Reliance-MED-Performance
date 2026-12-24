@@ -13,6 +13,7 @@ from io import BytesIO
 from docx import Document
 from docx.shared import RGBColor, Pt, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from med_units import MedUnit, MED3
 
 def standardize_dates(date_series):
     """Robust master parser for multi-format date registries.
@@ -481,6 +482,19 @@ SYNC_MAP = {
 
 LATENT_HEAT_STEAM_KJ_KG = 2330.0
 
+# Names for the per-unit instrument tag list on the Inputs tab.
+_TAG_LABELS = {
+    'sw_upper': 'Sea Water Upper', 'sw_lower': 'Sea Water Lower', 'sw_total': 'Sea Water Feed (total)',
+    'brine_ret': 'Brine Water Return', 'desal': 'Desal Production (net)', 'steam': 'LP Steam Consumption',
+    'cond_flow': 'Condensate Return', 'cond_temp': 'Condensate Temp', 'mra_t1': '1st Effect Vapour Temp',
+    'mra_bt1': '1st Effect Brine Temp', 'mra_press': '1st Effect Vapour Pressure',
+    'steam_in_t': 'Motive Steam Inlet Temp', 'brine_out_t': 'Brine Discharge Temp',
+    'sw_in_t': 'SW Condenser (FFC) I/L Temp', 'sw_out_t': 'SW Condenser (FFC) O/L Temp',
+    'cw_supply': 'CW Supply Temp', 'cw_return': 'CW Return Temp', 'brine_11': '11th Effect Brine Temp',
+    'stm_press': 'LP Steam Pressure', 'cw_flow': 'CW Flow', 'htc1_feed_flow': 'Feed Flow to 1st Effect',
+    'mid_effects_temp': 'Avg Brine Temp of Effects 4-5-6-7',
+}
+
 # --- Auto-registration of tab-mirrored widget keys -------------------------------------------------
 # Widget keys are seeded from SYNC_MAP on first load, and reloaded into it whenever a date is opened
 # or a bulk upload lands. A widget whose key is NOT in SYNC_MAP therefore renders permanently blank -
@@ -645,6 +659,26 @@ SOR_REF = {
     'Foam_PPM': 0.20,
 }
 
+# --- Unit profiles ------------------------------------------------------------------------------------
+# MED-4 is described by the constants in this file; the other units live in med_units.py. Everything
+# below that differs between units reads it from the profile it is handed.
+MED4 = MedUnit(
+    name="MED-4", number=4, file_prefix="MED4", ns="",
+    logs_key="daily_logs", coef_key="mra_coef",
+    db_file="MED4_Master_Database.csv", config_file="mra_config.json", model_file="mra_ai_model.pkl",
+    sor_ref=SOR_REF, sor_period=SOR_PERIOD, sor_htc_1st=HTC_1ST_U_SOR,
+    design_ref=DESIGN_REF, mra_design=MRA_DESIGN,
+    tags={'mra_t1': 'Z711TIT414', 'mra_bt1': 'Z711TIT401', 'cond_temp': 'Z711TIT415',
+          'htc1_feed_flow': 'Z711FIT424'},
+    antifoam_target=0.16,
+)
+MED_UNITS = {u.name: u for u in (MED3, MED4)}
+
+
+def _ref_txt(v, dp=1):
+    """Format an SOR reference for a report; 'Pending' while the unit has no baseline."""
+    return "Pending" if v is None else f"{v:.{dp}f}"
+
 
 def _num(v, dp=1, dash_if_zero=False):
     """Format a number for a report. Raw floats like 795.3299999999999 are unreadable in a
@@ -729,13 +763,15 @@ def _chart(plot_fn, figsize=(7.2, 2.9)):
 # -------------------------------------------------------------------------------------
 # INTERPRETATION ENGINE
 # -------------------------------------------------------------------------------------
-def build_interpretation(ops, mra, chem_ppm=None):
+def build_interpretation(ops, mra, chem_ppm=None, unit=None):
     """Turn the day's numbers into engineering findings, variance explanations and actions.
 
     Returns a dict with: status, headline, variance (list), fouling (dict), actions (list).
     Kept separate from document formatting so the daily and monthly reports, and the on-screen
     view, all describe the plant the same way.
     """
+    unit = unit or MED4
+    SOR_REF, HTC_1ST_U_SOR = unit.sor_ref, unit.sor_htc_1st
     out = {'variance': [], 'actions': [], 'fouling': {}, 'status': 'normal', 'headline': ''}
 
     gor = float(ops.get('GOR') or 0)
@@ -768,6 +804,12 @@ def build_interpretation(ops, mra, chem_ppm=None):
                 f"({gor_dev:+.1f}%), essentially in line with the reference condition."
             )
 
+    elif gor > 0 and SOR_REF['GOR'] is None:
+        out['variance'].append(
+            f"Gain Output Ratio was {gor:.2f} against a design figure of {unit.design_ref['GOR']:.1f}. "
+            f"No SOR baseline has been set for {unit.name} yet, so no deviation from clean condition is quoted."
+        )
+
     # ---- Throughput: separate a steam-supply constraint from an efficiency loss ----
     if steam > 0 and steam_dev is not None and steam_dev < -5:
         implied = abs(steam_dev) / 100.0 * SOR_REF['Steam_TPH'] * (gor if gor > 0 else SOR_REF['GOR'])
@@ -796,7 +838,13 @@ def build_interpretation(ops, mra, chem_ppm=None):
     out['fouling'] = {'first_dev': d_1, 'htc_1st': htc_1}
 
     worst = d_1
-    if worst is None:
+    if worst is None and htc_1 > 0 and HTC_1ST_U_SOR is None:
+        out['fouling']['verdict'] = (
+            f"The 1st effect heat transfer coefficient was {htc_1:.1f} W/m²K. No SOR baseline has been set for "
+            f"{unit.name} yet, so it is recorded for trending and cannot be graded for fouling."
+        )
+        out['fouling']['tier'] = 'pending'
+    elif worst is None:
         out['fouling']['verdict'] = "The 1st effect heat transfer coefficient was not calculable for this day, so no fouling assessment can be made."
         out['fouling']['tier'] = 'unknown'
     elif worst >= -5:
@@ -834,6 +882,11 @@ def build_interpretation(ops, mra, chem_ppm=None):
             f"negative deviation isolates performance loss that operating conditions do not explain, which "
             f"in a thermal desalination unit is characteristically scale."
         )
+    elif mra.get('not_calibrated'):
+        out['mra_text'] = (
+            f"The prediction model has not been calibrated for {unit.name} yet, so no predicted production or "
+            f"model-based fouling assessment is given."
+        )
     else:
         out['mra_text'] = "The MRA model did not return a valid prediction for this day, so no model-based fouling assessment is available."
 
@@ -844,6 +897,11 @@ def build_interpretation(ops, mra, chem_ppm=None):
     elif diff_pct <= -4.0 or out['fouling'].get('tier') == 'early':
         out['status'] = 'watch'
         out['headline'] = "Early performance deviation - corrective dosing advised"
+    elif HTC_1ST_U_SOR is None and pred <= 0:
+        # Nothing to judge the day against. Saying "within expected envelope" here would be a clean
+        # bill of health that nobody has actually established.
+        out['status'] = 'pending'
+        out['headline'] = "Performance recorded - SOR baseline pending"
     else:
         out['status'] = 'normal'
         out['headline'] = "Operating within expected performance envelope"
@@ -867,6 +925,11 @@ def build_interpretation(ops, mra, chem_ppm=None):
         out['actions'].append(
             "Re-assess after seven days. If HTC continues to decline, plan a cleaning window rather than "
             "continuing to increase chemical dosage."
+        )
+    elif out['status'] == 'pending':
+        out['actions'].append(
+            f"Establish the {unit.name} SOR baseline from a stable post-cleaning period and calibrate the "
+            "prediction model. Fouling assessment and corrective recommendations start once these are in place."
         )
     else:
         out['actions'].append(
@@ -976,24 +1039,26 @@ def _trend_figure(window, panels, ncols=2):
         return None
 
 
-def generate_comprehensive_report(date, ops, sor_dfs, w_data, chem_data, mra, skip_wq, remarks, history=None):
+def generate_comprehensive_report(date, ops, sor_dfs, w_data, chem_data, mra, skip_wq, remarks, history=None, unit=None):
+    unit = unit or MED4
+    SOR_REF, SOR_PERIOD, HTC_1ST_U_SOR = unit.sor_ref, unit.sor_period, unit.sor_htc_1st
     doc = Document()
     for s in doc.sections:
         s.left_margin = Inches(0.8); s.right_margin = Inches(0.8)
         s.top_margin = Inches(0.7); s.bottom_margin = Inches(0.7)
 
-    interp = build_interpretation(ops, mra, chem_data.get('anti_ppm') if isinstance(chem_data, dict) else None)
+    interp = build_interpretation(ops, mra, chem_data.get('anti_ppm') if isinstance(chem_data, dict) else None, unit)
 
     # ---- Cover block ----
-    doc.add_heading('MED-4 Daily Performance Report', 0).alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _para(doc, 'Reliance Industries Limited  |  Multi-Effect Distillation Unit 4',
+    doc.add_heading(f'{unit.name} Daily Performance Report', 0).alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _para(doc, f'Reliance Industries Limited  |  Multi-Effect Distillation Unit {unit.number}',
           size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
     _para(doc, f"Reporting date: {date.strftime('%d %B %Y')}", bold=True, size=11,
           align=WD_ALIGN_PARAGRAPH.CENTER)
     _para(doc, 'Prepared by Chembond Water Technologies Limited', italic=True, size=10,
           align=WD_ALIGN_PARAGRAPH.CENTER)
 
-    color = {'normal': RGBColor(0, 128, 0), 'watch': RGBColor(216, 130, 43), 'action': RGBColor(200, 40, 40)}[interp['status']]
+    color = {'normal': RGBColor(0, 128, 0), 'watch': RGBColor(216, 130, 43), 'action': RGBColor(200, 40, 40), 'pending': RGBColor(90, 107, 123)}[interp['status']]
     _para(doc, f"Assessment: {interp['headline']}", bold=True, size=12, color=color,
           align=WD_ALIGN_PARAGRAPH.CENTER)
 
@@ -1003,7 +1068,7 @@ def generate_comprehensive_report(date, ops, sor_dfs, w_data, chem_data, mra, sk
     # Recovery ... Overall plant heat transfer coefficient was the first effect ..."), left over from
     # removing STEC and Overall HTC, and it went out in client reports like that.
     doc.add_paragraph(
-        f"On {date.strftime('%d %B %Y')} the MED-4 unit produced {_num(ops.get('Gross Prod'))} m³/h gross "
+        f"On {date.strftime('%d %B %Y')} the {unit.name} unit produced {_num(ops.get('Gross Prod'))} m³/h gross "
         f"at a Gain Output Ratio of {_num(ops.get('GOR'), 2)}, with a steam economy of "
         f"{_num(ops.get('Economy'), 3)} MT steam per m³ desal. Recovery from seawater feed was "
         f"{_num(ops.get('Recovery'))}% and the first effect heat transfer coefficient was "
@@ -1015,18 +1080,18 @@ def generate_comprehensive_report(date, ops, sor_dfs, w_data, chem_data, mra, sk
     _table(doc,
            ['Indicator', 'Value', f'SOR Reference ({SOR_PERIOD})', 'Deviation'],
            [
-               ['Gross production (m³/h)', _num(ops.get('Gross Prod')), _num(SOR_REF['Gross_Prod']),
+               ['Gross production (m³/h)', _num(ops.get('Gross Prod')), _ref_txt(SOR_REF['Gross_Prod'], 1),
                 _dev_str(ops.get('Gross Prod'), SOR_REF['Gross_Prod'])],
-               ['Gain Output Ratio', _num(ops.get('GOR'), 2), f"{SOR_REF['GOR']:.2f}",
+               ['Gain Output Ratio', _num(ops.get('GOR'), 2), _ref_txt(SOR_REF['GOR'], 2),
                 _dev_str(ops.get('GOR'), SOR_REF['GOR'])],
-               ['1st Effect HTC (W/m²K)', _num(ops.get('htc_1st')), f"{HTC_1ST_U_SOR:.1f}",
+               ['1st Effect HTC (W/m²K)', _num(ops.get('htc_1st')), _ref_txt(HTC_1ST_U_SOR, 1),
                 f"{interp['fouling']['first_dev']:+.1f}%" if interp['fouling'].get('first_dev') is not None else '-'],
-               ['Recovery (%)', _num(ops.get('Recovery')), _num(SOR_REF['Conversion_Pct'], 2),
+               ['Recovery (%)', _num(ops.get('Recovery')), _ref_txt(SOR_REF['Conversion_Pct'], 2),
                 _dev_str(ops.get('Recovery'), SOR_REF['Conversion_Pct'])],
                # Added at site's request (Pramod, 16 Sep 2026).
-               ['Delta T, 1st effect vapour − brine (°C)', _num(ops.get('dt_1st'), 2), f"{SOR_REF['DT_1st']:.2f}",
+               ['Delta T, 1st effect vapour − brine (°C)', _num(ops.get('dt_1st'), 2), _ref_txt(SOR_REF['DT_1st'], 2),
                 _dev_str(ops.get('dt_1st'), SOR_REF['DT_1st'])],
-               ['Steam Economy, steam / desal (MT/m³)', _num(ops.get('Economy'), 3), f"{SOR_REF['Steam_Economy']:.3f}",
+               ['Steam Economy, steam / desal (MT/m³)', _num(ops.get('Economy'), 3), _ref_txt(SOR_REF['Steam_Economy'], 3),
                 _dev_str(ops.get('Economy'), SOR_REF['Steam_Economy'])],
            ],
            widths=[2.6, 1.2, 1.5, 1.1])
@@ -1045,7 +1110,7 @@ def generate_comprehensive_report(date, ops, sor_dfs, w_data, chem_data, mra, sk
     _table(doc,
            ['Heat exchanger', 'Measured (W/m²K)', 'Post-clean SOR', 'Deviation'],
            [
-               ['First effect', _num(ops.get('htc_1st')), f"{HTC_1ST_U_SOR:.1f}",
+               ['First effect', _num(ops.get('htc_1st')), _ref_txt(HTC_1ST_U_SOR, 1),
                 f"{interp['fouling']['first_dev']:+.1f}%" if interp['fouling'].get('first_dev') is not None else '-'],
            ],
            widths=[1.8, 1.7, 1.5, 1.4])
@@ -1075,7 +1140,8 @@ def generate_comprehensive_report(date, ops, sor_dfs, w_data, chem_data, mra, sk
     _start = (pd.Timestamp(date) - pd.Timedelta(days=REPORT_TREND_DAYS - 1)).strftime('%d %b %Y')
     doc.add_paragraph(
         f"Key indicators and feed TSS from {_start} to {date.strftime('%d %b %Y')}. "
-        f"The dashed red line is the SOR baseline ({SOR_PERIOD}) where one applies."
+        + (f"The dashed red line is the SOR baseline ({SOR_PERIOD}) where one applies." if HTC_1ST_U_SOR is not None
+           else f"No SOR baseline has been set for {unit.name} yet, so none is drawn.")
     )
     doc.add_heading('Key indicator trend', level=2)
     _kpi_png = _trend_figure(_win, [
@@ -1248,7 +1314,10 @@ def get_cleaning_dates(coef_cfg):
     """Return stored cleaning dates as a sorted list of date objects, newest last."""
     raw = (coef_cfg or {}).get(CLEANING_KEY) or []
     if isinstance(raw, str):
-        raw = [x.strip() for x in raw.split(",") if x.strip()]
+        # The config tab stores this list as text, e.g. "['2026-09-03', '2026-10-01']". The brackets and
+        # quotes must go or no date parses, and recorded cleanings vanish on the next app start.
+        raw = [x.strip(" []'\"") for x in raw.split(",")]
+        raw = [x for x in raw if x]
     out = []
     for item in raw:
         try:
@@ -1354,8 +1423,9 @@ def _add_wq_section(doc, run, heading_no):
     return any_data
 
 
-def _add_chem_section(doc, run, heading_no):
+def _add_chem_section(doc, run, heading_no, unit=None):
     """Antiscalant and antifoam: consumption, dose rate and delivered ppm against SOR target."""
+    SOR_REF = (unit or MED4).sor_ref
     doc.add_heading(f'{heading_no}. Chemical Programme', level=1)
     doc.add_paragraph(
         "Antiscalant and antifoam performance across the period. Dosed ppm is derived from recorded "
@@ -1453,7 +1523,7 @@ def _add_coverage_section(doc, d, run, heading_no, expected_days=None):
         doc.add_paragraph("All data groups were fully populated for this period.")
 
 
-def generate_period_report(df_period, period_label, period_kind="Period"):
+def generate_period_report(df_period, period_label, period_kind="Period", unit=None):
     """Build the aggregate performance report for ANY span of days.
 
     Previously this was hard-wired to a calendar month (it took a month name and a year and printed
@@ -1462,6 +1532,8 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
     calendar month was selected, otherwise 'Period'. Nothing about the underlying maths changed - it
     always operated on whatever rows it was handed.
     """
+    unit = unit or MED4
+    SOR_REF, HTC_1ST_U_SOR = unit.sor_ref, unit.sor_htc_1st
     doc = Document()
     for s in doc.sections:
         s.left_margin = Inches(0.8); s.right_margin = Inches(0.8)
@@ -1496,9 +1568,9 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
         period = f"{d['_d'].min().strftime('%d %B %Y')} to {d['_d'].max().strftime('%d %B %Y')}"
 
     # ---- Cover: the month is now unmistakable ----
-    doc.add_heading(f'MED-4 {period_kind} Performance Report', 0).alignment = WD_ALIGN_PARAGRAPH.CENTER
+    doc.add_heading(f'{unit.name} {period_kind} Performance Report', 0).alignment = WD_ALIGN_PARAGRAPH.CENTER
     _para(doc, period_label, bold=True, size=20, align=WD_ALIGN_PARAGRAPH.CENTER)
-    _para(doc, 'Reliance Industries Limited  |  Multi-Effect Distillation Unit 4', size=11,
+    _para(doc, f'Reliance Industries Limited  |  Multi-Effect Distillation Unit {unit.number}', size=11,
           align=WD_ALIGN_PARAGRAPH.CENTER)
     if period:
         _para(doc, f"Period covered: {period}  ({n_days} operating days)", size=10,
@@ -1527,11 +1599,13 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
 
     doc.add_heading('1. Executive Summary', level=1)
     doc.add_paragraph(
-        f"Over {n_days} operating days across {period_label}, MED-4 averaged "
+        f"Over {n_days} operating days across {period_label}, {unit.name} averaged "
         f"{_num(avg('Gross production'))} m³/h gross production at a Gain Output Ratio of "
-        f"{_num(gor_m, 2)} against an SOR reference of {SOR_REF['GOR']:.2f}. The first effect heat "
-        f"transfer coefficient averaged {_num(htc_1_m)} W/m²K against an SOR baseline of "
-        f"{HTC_1ST_U_SOR:.0f} W/m²K."
+        f"{_num(gor_m, 2)}"
+        + (f" against an SOR reference of {SOR_REF['GOR']:.2f}" if SOR_REF['GOR'] is not None else "")
+        + f". The first effect heat transfer coefficient averaged {_num(htc_1_m)} W/m²K"
+        + (f" against an SOR baseline of {HTC_1ST_U_SOR:.0f} W/m²K." if HTC_1ST_U_SOR is not None
+           else f". The SOR baseline for {unit.name} is pending.")
     )
     if trend_txt:
         doc.add_paragraph(trend_txt.strip())
@@ -1540,7 +1614,8 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
         {'GOR': gor_m, 'Steam': avg('LP Steam consumption'), 'Gross Prod': avg('Gross production'),
          'htc_1st': htc_1_m, 'Recovery': avg('Recovery')},
         {'Predicted': 0, 'Residual': 0, 'Actual': 0},
-        avg('Anti_PPM') if pd.notna(avg('Anti_PPM')) else None
+        avg('Anti_PPM') if pd.notna(avg('Anti_PPM')) else None,
+        unit
     )
     doc.add_paragraph(interp_m['fouling'].get('verdict', ''))
 
@@ -1576,8 +1651,11 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
     doc.add_page_break()
     doc.add_heading('4. Performance Trends', level=1)
     doc.add_paragraph(
-        "The charts below show how the unit behaved across the reporting period. Dashed red lines mark the System "
-        "Operating Reference, which represents the unit's expected performance in clean condition."
+        "The charts below show how the unit behaved across the reporting period. "
+        + ("Dashed red lines mark the System "
+           "Operating Reference, which represents the unit's expected performance in clean condition."
+           if HTC_1ST_U_SOR is not None else
+           f"No System Operating Reference has been set for {unit.name} yet, so no reference line is drawn.")
     )
     x = run['_d'] if '_d' in run.columns else range(len(run))
 
@@ -1588,20 +1666,22 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
         plt.setp(ax.get_xticklabels(), rotation=30, ha='right')
     def _gor(ax, plt):
         ax.plot(x, run['GOR'], marker='o', ms=3, lw=1.4, color='#00A06A', label='GOR')
-        ax.axhline(SOR_REF['GOR'], ls='--', color='red', lw=1, label=f"SOR {SOR_REF['GOR']}")
-        ax.set_ylabel('GOR'); ax.set_title('Gain Output Ratio vs SOR', fontsize=10)
+        if SOR_REF['GOR'] is not None:
+            ax.axhline(SOR_REF['GOR'], ls='--', color='red', lw=1, label=f"SOR {SOR_REF['GOR']}")
+        ax.set_ylabel('GOR'); ax.set_title('Gain Output Ratio vs SOR' if SOR_REF['GOR'] is not None else 'Gain Output Ratio', fontsize=10)
         ax.grid(alpha=.3); ax.legend(fontsize=7); ax.tick_params(labelsize=7)
         plt.setp(ax.get_xticklabels(), rotation=30, ha='right')
     def _htc1(ax, plt):
         ax.plot(x, run['1st Effect HTC'], marker='o', ms=3, lw=1.4, color='#D9822B')
-        ax.axhline(HTC_1ST_U_SOR, ls='--', color='red', lw=1, label=f"SOR {HTC_1ST_U_SOR:.0f}")
-        ax.set_ylabel('W/m²K'); ax.set_title('First Effect HTC vs SOR (fouling indicator)', fontsize=10)
+        if HTC_1ST_U_SOR is not None:
+            ax.axhline(HTC_1ST_U_SOR, ls='--', color='red', lw=1, label=f"SOR {HTC_1ST_U_SOR:.0f}")
+        ax.set_ylabel('W/m²K'); ax.set_title('First Effect HTC vs SOR (fouling indicator)' if HTC_1ST_U_SOR is not None else 'First Effect HTC', fontsize=10)
         ax.grid(alpha=.3); ax.legend(fontsize=7); ax.tick_params(labelsize=7)
         plt.setp(ax.get_xticklabels(), rotation=30, ha='right')
 
     any_chart = False
     for fn, caption in ((_prod, "Daily gross production."),
-                        (_gor, "Thermal efficiency against the SOR reference."),
+                        (_gor, "Thermal efficiency against the SOR reference." if SOR_REF['GOR'] is not None else "Thermal efficiency."),
                         (_htc1, "First effect heat transfer coefficient, the earliest indicator of scaling.")):
         buf = _chart(fn)
         if buf:
@@ -1649,13 +1729,14 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
                 ax.axhline(SOR_REF['Anti_PPM'], ls='--', color='red', lw=1,
                            label=f"SOR target {SOR_REF['Anti_PPM']:g}")
                 ax.legend(fontsize=7)
-            ax.set_ylabel('ppm'); ax.set_title('Antiscalant Dosed vs SOR Target', fontsize=10)
+            ax.set_ylabel('ppm'); ax.set_title('Antiscalant Dosed vs SOR Target' if SOR_REF.get('Anti_PPM') else 'Antiscalant Dosed', fontsize=10)
             ax.grid(alpha=.3); ax.tick_params(labelsize=7)
             plt.setp(ax.get_xticklabels(), rotation=30, ha='right')
         buf = _chart(_as_chart)
         if buf:
             doc.add_picture(buf, width=Inches(6.4))
-            _para(doc, "Antiscalant delivered to the unit against the reference dose.", italic=True, size=8)
+            _para(doc, "Antiscalant delivered to the unit against the reference dose." if SOR_REF.get('Anti_PPM')
+                  else "Antiscalant delivered to the unit.", italic=True, size=8)
             any_chart = True
 
     if not _wq_drawn:
@@ -1671,7 +1752,7 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
     _add_wq_section(doc, run, 5)
 
     # ---- 6. Chemical programme ----
-    _add_chem_section(doc, run, 6)
+    _add_chem_section(doc, run, 6, unit)
 
     # ---- 7. Assessment and recommendations ----
     doc.add_page_break()
@@ -1696,7 +1777,7 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
 
     doc.add_heading('Chembond scope', level=2)
     doc.add_paragraph(
-        "Chembond Water Technologies maintains continuous performance monitoring of MED-4, covering thermal "
+        "Chembond Water Technologies maintains continuous performance monitoring of " + unit.name + ", covering thermal "
         "efficiency, heat transfer integrity, water chemistry and antiscalant programme effectiveness. The "
         "analysis above is generated from the unit's own operating data and calibrated against its "
         "post-cleaning reference condition, enabling scale formation to be identified and corrected before "
@@ -1711,9 +1792,9 @@ def generate_period_report(df_period, period_label, period_kind="Period"):
     return bio.getvalue()
 
 
-def generate_monthly_report(df_month, month_str, year_str):
+def generate_monthly_report(df_month, month_str, year_str, unit=None):
     """Thin wrapper kept so the existing calendar-month button keeps its exact previous behaviour."""
-    return generate_period_report(df_month, f"{month_str} {year_str}", period_kind="Monthly")
+    return generate_period_report(df_month, f"{month_str} {year_str}", period_kind="Monthly", unit=unit)
 
 
 def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, save_database, save_config,
@@ -1732,11 +1813,11 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
     def get_v(var_name): return st.session_state.vars[var_name]
 
-    if 'sync_initialized' not in st.session_state:
-        for var_name, keys in SYNC_MAP.items():
-            for k in keys: 
-                if k not in st.session_state: st.session_state[k] = st.session_state.vars[var_name]
-        st.session_state.sync_initialized = True
+    # Runs on every render, not just the first: Streamlit discards a control's state while another page
+    # is open, and seeding only once left every input reading 0 after a trip to the Central Hub.
+    for var_name, keys in SYNC_MAP.items():
+        for k in keys:
+            if k not in st.session_state: st.session_state[k] = st.session_state.vars[var_name]
 
     if 'shared_effect_df' not in st.session_state or 'Live Vapor (°C)' not in st.session_state.shared_effect_df.columns:
         st.session_state.shared_effect_df = pd.DataFrame({
@@ -1745,12 +1826,60 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             "Live Brine (°C)": [np.nan] * 11
         })
 
-    med_unit_choice = st.sidebar.selectbox("Select Active Unit Train", [f"MED-{unit_idx}" for unit_idx in range(1, 12)], index=3)
-    if med_unit_choice != "MED-4":
+    # The chosen unit is kept in a plain variable (not only the widget key) so it survives a visit to
+    # another page and can be set by the Central Hub buttons.
+    if 'med_unit_choice' not in st.session_state:
+        st.session_state.med_unit_choice = "MED-4"
+    if 'med_unit_select' not in st.session_state:
+        st.session_state.med_unit_select = st.session_state.med_unit_choice
+    med_unit_choice = st.sidebar.selectbox("Select Active Unit Train", [f"MED-{unit_idx}" for unit_idx in range(1, 12)],
+                                           key="med_unit_select")
+    st.session_state.med_unit_choice = med_unit_choice
+    if med_unit_choice not in MED_UNITS:
         st.title(f"{med_unit_choice}")
         st.info(f"System data hooks for {med_unit_choice} are under configuration. Diagnostic dashboard metrics will become available upon plant startup.")
         render_chatbot()
         return
+
+    # Everything unit-specific below comes from this profile.
+    unit = MED_UNITS[med_unit_choice]
+    SOR_REF, SOR_PERIOD, HTC_1ST_U_SOR = unit.sor_ref, unit.sor_period, unit.sor_htc_1st
+    DESIGN_REF, MRA_DESIGN = unit.design_ref, unit.mra_design
+    sor_pending = HTC_1ST_U_SOR is None
+    if unit is not MED4:
+        LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE = unit.db_file, unit.config_file, unit.model_file
+
+    # Switching unit forces the date block below to clear every reading and reload it from the new
+    # unit's registry, so one unit's numbers can never be left on screen (or saved) under the other.
+    if st.session_state.get('active_med_unit', unit.name) != unit.name:
+        st.session_state.last_selected_date = None
+        for _area in ('area_1st', 'area_overall'):
+            st.session_state.vars[_area] = DEFAULTS[_area]
+            for _k in SYNC_MAP[_area]:
+                st.session_state[_k] = DEFAULTS[_area]
+    st.session_state.active_med_unit = unit.name
+
+    if st.session_state.get(f"load_failed:{LOCAL_DB_FILE}"):
+        # Carrying on with an empty registry would let the next save replace the real one.
+        st.title(f"{unit.name} Management Suite")
+        st.error(f"{unit.name} data could not be read from the cloud sheet. Nothing has been lost, but the suite is "
+                 "locked until it loads so that a save cannot overwrite the stored records.")
+        if st.button("Try again", key=unit.key("retry_load")):
+            st.session_state.pop(unit.logs_key, None)
+            st.cache_resource.clear()
+            st.rerun()
+        render_chatbot()
+        return
+
+    _write_database = save_database
+
+    def save_database(db, df, target_file):
+        """Stop before the success message if the registry did not reach the cloud sheet."""
+        if not _write_database(db, df, target_file):
+            st.error(f"NOT SAVED: the {unit.name} cloud sheet could not be updated. Your entries are still on this "
+                     "screen - wait a minute and save again before closing the page.")
+            st.stop()
+        return True
             
     st.sidebar.divider()
     # Build indicator. Lets you confirm at a glance which code Streamlit Cloud is actually serving,
@@ -1761,12 +1890,16 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
     # opened on a date with no record, reset every field to 0, and showed HTC/KPIs as 0 - even though
     # the registry and the trend charts were perfectly fine.
     _default_date = datetime.date.today()
-    _logs0 = st.session_state.get('daily_logs')
+    _logs0 = st.session_state.get(unit.logs_key)
     if _logs0 is not None and not _logs0.empty and 'Date' in _logs0.columns:
         _d = standardize_dates(_logs0['Date']).dropna()
         if not _d.empty:
             _default_date = _d.max().date()
-    log_date = st.sidebar.date_input("Date", _default_date, format="DD/MM/YYYY")
+    # MED-4 keeps its original unkeyed control. Other units need their own, or a date picked for one unit
+    # would carry over to the next. The default is part of the key so that the control still jumps to
+    # the newest record after an upload, as MED-4's does.
+    log_date = st.sidebar.date_input("Date", _default_date, format="DD/MM/YYYY",
+                                     key=unit.key(f"date_{_default_date}") if unit.ns else None)
     log_date_str = log_date.strftime('%Y-%m-%d')
     if _default_date != datetime.date.today() and log_date == _default_date:
         st.sidebar.caption(f"Showing latest record ({_default_date.strftime('%d-%m-%Y')}).")
@@ -1795,15 +1928,15 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             for tk in SYNC_MAP.get(var_key, []):
                 st.session_state[tk] = zero_val
 
-        if not st.session_state.daily_logs.empty and 'Date' in st.session_state.daily_logs.columns:
+        if not st.session_state[unit.logs_key].empty and 'Date' in st.session_state[unit.logs_key].columns:
             # CORE FIX: Standardize all registry dates right now, extract as safe strings
-            db_dates_parsed = standardize_dates(st.session_state.daily_logs['Date'])
+            db_dates_parsed = standardize_dates(st.session_state[unit.logs_key]['Date'])
             db_dates = db_dates_parsed.dt.strftime('%Y-%m-%d').values
             
             if log_date_str in db_dates:
                 date_found = True
                 row_idx = np.where(db_dates == log_date_str)[0][-1]
-                row = st.session_state.daily_logs.iloc[row_idx]
+                row = st.session_state[unit.logs_key].iloc[row_idx]
                 
                 db_to_var_mapping = {
                     'gross': ['Gross production'], 
@@ -1904,8 +2037,10 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             st.session_state.date_status_n = 0
             st.rerun()
 
-    # Display MED-4 Title
-    st.title("MED-4 Management Suite")
+    st.title(f"{unit.name} Management Suite")
+    if sor_pending:
+        st.info(f"**{unit.name} SOR baseline pending.** Readings, KPIs, trends and reports work as normal. SOR "
+                "comparisons and fouling alerts stay off until a post-cleaning baseline is set.")
 
     # State plainly what the selected date actually holds. Every field was cleared before loading, so
     # anything not supplied by this date's record reads 0 rather than carrying over from another day.
@@ -1992,6 +2127,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
     ops_data['fouling_1st'] = 1 / ops_data['htc_1st'] if ops_data['htc_1st'] > 0 else 0
     # Rf = 1/U_actual - 1/U_SOR_baseline   (col AC)
     ops_data['rf_1st'] = (
+        np.nan if sor_pending else
         (1 / ops_data['htc_1st']) - (1 / HTC_1ST_U_SOR) if ops_data['htc_1st'] > 0 else 0
     )
 
@@ -2006,7 +2142,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
     ops_data['dt_overall_simple'] = get_v('mra_t1') - get_v('brine_11')
 
     mra_data = {}
-    coefs = st.session_state.mra_coef 
+    coefs = st.session_state[unit.coef_key] 
     model_type = coefs.get("model_type", "OLS")
 
     # Live predictor vector, built straight off MED_MRA_PARAMS so it can never fall out of step with
@@ -2016,7 +2152,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
     # Per-plant reference values written by the last calibration, falling back to the provisional
     # figures until a calibration has actually been committed.
-    live_baseline = {k: float(coefs.get(f"BASE_{k}", MRA_BASELINE[k])) for k in MRA_COEF_KEYS}
+    # MRA_BASELINE holds MED-4's operating means, so a unit that requires its own calibration gets blanks.
+    live_baseline = {k: float(coefs.get(f"BASE_{k}", np.nan if unit.require_calibration else MRA_BASELINE[k]))
+                     for k in MRA_COEF_KEYS}
 
     # Flags the dashboard uses to be upfront about how trustworthy the number is.
     mra_data['calibrated'] = bool(coefs.get("calibrated", 0))
@@ -2073,6 +2211,11 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
     mra_data['Actual'] = ops_data['Gross Prod']
     mra_data['Residual'] = mra_data['Actual'] - mra_data['Predicted']
+    mra_pending = unit.require_calibration and not mra_data['calibrated']
+    if mra_pending:
+        # The default intercept is MED-4's mean production. Predicting from it would raise fouling
+        # alerts on this unit from another unit's output.
+        mra_data.update(Predicted=0.0, Residual=0.0, not_calibrated=True)
 
     var_data = []
     for _key, _label, _val in zip(MRA_COEF_KEYS, MRA_LABELS, live_input_arr):
@@ -2095,7 +2238,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
         all. Returns None when there is no record, which the report prints as 'No record'.
         """
         try:
-            _lg = st.session_state.get('daily_logs')
+            _lg = st.session_state.get(unit.logs_key)
             if _lg is None or _lg.empty or 'Date' not in _lg.columns:
                 return None
             _t = _lg.copy()
@@ -2159,55 +2302,60 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             # ---------------------------------------------------------------- 1 · OPERATIONAL
             with entry[0]:
                 st.caption("Source sheet: **Operational data**. Everything the plant logs daily from the DCS.")
+                if unit is not MED4:
+                    with st.expander(f"{unit.name} instrument tags"):
+                        st.dataframe(pd.DataFrame(
+                            [(_TAG_LABELS[v], t) for v, t in unit.tags.items()], columns=["Reading", "Tag"]),
+                            use_container_width=True, hide_index=True)
 
                 st.markdown("**Flows** — m³/h (steam in TPH)")
                 f1, f2, f3, f4 = st.columns(4)
                 with f1:
-                    st.number_input("Sea Water Upper", key="in_sw_up", on_change=sync_var, args=('sw_upper', 'in_sw_up'))
-                    st.number_input("Sea Water Lower", key="in_sw_low", on_change=sync_var, args=('sw_lower', 'in_sw_low'))
+                    st.number_input("Sea Water Upper", key="in_sw_up", on_change=sync_var, args=('sw_upper', 'in_sw_up'), help=unit.tag_help('sw_upper'))
+                    st.number_input("Sea Water Lower", key="in_sw_low", on_change=sync_var, args=('sw_lower', 'in_sw_low'), help=unit.tag_help('sw_lower'))
                 with f2:
-                    st.number_input("Sea Water Feed (total)", key="in_sw_tot", on_change=sync_var, args=('sw_total', 'in_sw_tot'))
-                    st.number_input("Brine Water Return", key="in_brine", on_change=sync_var, args=('brine_ret', 'in_brine'))
+                    st.number_input("Sea Water Feed (total)", key="in_sw_tot", on_change=sync_var, args=('sw_total', 'in_sw_tot'), help=unit.tag_help('sw_total'))
+                    st.number_input("Brine Water Return", key="in_brine", on_change=sync_var, args=('brine_ret', 'in_brine'), help=unit.tag_help('brine_ret'))
                 with f3:
-                    st.number_input("Desal Production (net)", key="in_desal", on_change=sync_var, args=('desal', 'in_desal'))
+                    st.number_input("Desal Production (net)", key="in_desal", on_change=sync_var, args=('desal', 'in_desal'), help=unit.tag_help('desal'))
                     st.number_input("Gross Production", key="in_gross", on_change=sync_var, args=('gross', 'in_gross'))
                 with f4:
-                    st.number_input("LP Steam Consumption (TPH)", key="in_steam", on_change=sync_var, args=('steam', 'in_steam'))
-                    st.number_input("Condensate Return", key="in_cond_flow", on_change=sync_var, args=('cond_flow', 'in_cond_flow'))
+                    st.number_input("LP Steam Consumption (TPH)", key="in_steam", on_change=sync_var, args=('steam', 'in_steam'), help=unit.tag_help('steam'))
+                    st.number_input("Condensate Return", key="in_cond_flow", on_change=sync_var, args=('cond_flow', 'in_cond_flow'), help=unit.tag_help('cond_flow'))
 
                 st.divider()
                 st.markdown("**Temperatures** — °C")
                 t1, t2, t3, t4 = st.columns(4)
                 with t1:
                     st.number_input("1st Effect Vapour Temp", key="in_t1", on_change=sync_var, args=('mra_t1', 'in_t1'),
-                                    help="Tag Z711TIT414. Feeds BOTH HTC calculations as the hot-side source temp.")
+                                    help=f"Tag {unit.tags['mra_t1']}. Feeds BOTH HTC calculations as the hot-side source temp.")
                     st.number_input("1st Effect Brine Temp", key="in_bt1", on_change=sync_var, args=('mra_bt1', 'in_bt1'),
-                                    help="Tag Z711TIT401. Hot-side sink for the 1st Effect HTC.")
+                                    help=f"Tag {unit.tags['mra_bt1']}. Hot-side sink for the 1st Effect HTC.")
                 with t2:
                     st.number_input("Condensate Temp", key="in_cond_temp", on_change=sync_var, args=('cond_temp', 'in_cond_temp'),
-                                    help="Tag Z711TIT415. Cold-side source for BOTH HTC calculations.")
+                                    help=f"Tag {unit.tags['cond_temp']}. Cold-side source for BOTH HTC calculations.")
                     st.number_input("Brine Discharge Temp", key="in_brine_out", on_change=sync_var, args=('brine_out_t', 'in_brine_out'),
-                                    help="Brine discharge temperature (recorded for reference).")
+                                    help=" ".join(filter(None, [unit.tag_help('brine_out_t'), "Brine discharge temperature (recorded for reference)."])))
                 with t3:
-                    st.number_input("11th Effect Brine Temp", key="in_brine_11", on_change=sync_var, args=('brine_11', 'in_brine_11'))
-                    st.number_input("Motive Steam Inlet Temp", key="in_steam_in_t", on_change=sync_var, args=('steam_in_t', 'in_steam_in_t'))
+                    st.number_input("11th Effect Brine Temp", key="in_brine_11", on_change=sync_var, args=('brine_11', 'in_brine_11'), help=unit.tag_help('brine_11'))
+                    st.number_input("Motive Steam Inlet Temp", key="in_steam_in_t", on_change=sync_var, args=('steam_in_t', 'in_steam_in_t'), help=unit.tag_help('steam_in_t'))
                 with t4:
-                    st.number_input("SW Condenser (FFC) I/L Temp", key="in_sw_in", on_change=sync_var, args=('sw_in_t', 'in_sw_in'))
-                    st.number_input("SW Condenser (FFC) O/L Temp", key="in_sw_out", on_change=sync_var, args=('sw_out_t', 'in_sw_out'))
+                    st.number_input("SW Condenser (FFC) I/L Temp", key="in_sw_in", on_change=sync_var, args=('sw_in_t', 'in_sw_in'), help=unit.tag_help('sw_in_t'))
+                    st.number_input("SW Condenser (FFC) O/L Temp", key="in_sw_out", on_change=sync_var, args=('sw_out_t', 'in_sw_out'), help=unit.tag_help('sw_out_t'))
 
                 st.divider()
                 st.markdown("**Pressures, Cooling Water & Chemicals**")
                 p1, p2, p3, p4 = st.columns(4)
                 with p1:
-                    st.number_input("1st Effect Vapour Pressure (mmHg)", key="in_press", on_change=sync_var, args=('mra_press', 'in_press'))
-                    st.number_input("LP Steam Pressure (kg/cm²g)", key="in_stm_press", on_change=sync_var, args=('stm_press', 'in_stm_press'))
+                    st.number_input("1st Effect Vapour Pressure (mmHg)", key="in_press", on_change=sync_var, args=('mra_press', 'in_press'), help=unit.tag_help('mra_press'))
+                    st.number_input("LP Steam Pressure (kg/cm²g)", key="in_stm_press", on_change=sync_var, args=('stm_press', 'in_stm_press'), help=unit.tag_help('stm_press'))
                 with p2:
                     st.number_input("Sea Water Pressure (kg/cm²g)", key="in_sw_press", on_change=sync_var, args=('sw_press', 'in_sw_press'))
                     st.number_input("Brine Discharge Pressure (kg/cm²g)", key="in_brine_press", on_change=sync_var, args=('brine_press', 'in_brine_press'))
                 with p3:
-                    st.number_input("CW Supply Temp (°C)", key="in_cw_supply", on_change=sync_var, args=('cw_supply', 'in_cw_supply'))
-                    st.number_input("CW Return Temp (°C)", key="in_cw_return", on_change=sync_var, args=('cw_return', 'in_cw_return'))
-                    st.number_input("CW Flow (m³/h)", key="in_cw_flow", on_change=sync_var, args=('cw_flow', 'in_cw_flow'))
+                    st.number_input("CW Supply Temp (°C)", key="in_cw_supply", on_change=sync_var, args=('cw_supply', 'in_cw_supply'), help=unit.tag_help('cw_supply'))
+                    st.number_input("CW Return Temp (°C)", key="in_cw_return", on_change=sync_var, args=('cw_return', 'in_cw_return'), help=unit.tag_help('cw_return'))
+                    st.number_input("CW Flow (m³/h)", key="in_cw_flow", on_change=sync_var, args=('cw_flow', 'in_cw_flow'), help=unit.tag_help('cw_flow'))
                 with p4:
                     st.number_input("Antiscalant Dosed (ppm)", key="in_anti_ppm", on_change=sync_var, args=('chem_anti_ppm', 'in_anti_ppm'))
                     st.number_input("Antiscalant Consumption (kg/hr)", key="in_anti_cons", on_change=sync_var, args=('chem_anti_cons', 'in_anti_cons'))
@@ -2225,14 +2373,16 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 # date, merging into the existing row - bulk-uploaded data for the date is left untouched.
                 st.markdown("**Save manual readings**")
                 st.caption(
-                    "Sea water / LP steam / brine pressure, CW flow, condensate conductivity and remarks are not "
-                    f"in the bulk sheet. Save them here so they stay in the history for {log_date.strftime('%d-%m-%Y')}. "
+                    ("Sea water / LP steam / brine pressure, CW flow, condensate conductivity and remarks are not "
+                     "in the bulk sheet. " if not unit.op_extra_columns else
+                     "Condensate conductivity is not in the bulk sheet; the pressures and CW flow are, but can also be typed here. ")
+                    + f"Save them here so they stay in the history for {log_date.strftime('%d-%m-%Y')}. "
                     "Fields left at 0 are skipped, so they never overwrite a value saved earlier."
                 )
                 m_pwd, m_btn = st.columns([2, 1])
-                manual_pwd = m_pwd.text_input("Password", type="password", key="pwd_manual",
+                manual_pwd = m_pwd.text_input("Password", type="password", key=unit.key("pwd_manual"),
                                               label_visibility="collapsed", placeholder="Master password to save")
-                if m_btn.button("Save manual readings", use_container_width=True, key="b_save_manual"):
+                if m_btn.button("Save manual readings", use_container_width=True, key=unit.key("b_save_manual")):
                     if manual_pwd == "":
                         st.warning("Enter the master password, then click Save manual readings.")
                     elif manual_pwd == "12345678":
@@ -2246,9 +2396,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         if n_saved == 0:
                             st.warning("Nothing to save - all the manual fields are 0 and remarks are empty.")
                         else:
-                            st.session_state.daily_logs = upsert_daily_logs(
-                                st.session_state.daily_logs, pd.DataFrame(manual_row))
-                            save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                            st.session_state[unit.logs_key] = upsert_daily_logs(
+                                st.session_state[unit.logs_key], pd.DataFrame(manual_row))
+                            save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                             st.success(f"Saved {n_saved} manual field(s) for {log_date.strftime('%d-%m-%Y')}.")
                             time.sleep(1.0)
                             st.rerun()
@@ -2279,7 +2429,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                     st.number_input(
                         "Feed Flow to 1st Effect (m³/h)", key="in_htc1_feed_flow",
                         on_change=sync_var, args=('htc1_feed_flow', 'in_htc1_feed_flow'),
-                        help="Tag Z711FIT424 as recorded on the 1st-effect sheet (~514 m³/h). This is NOT the total "
+                        help=f"Tag {unit.tags['htc1_feed_flow']} as recorded on the 1st-effect sheet (~514 m³/h). This is NOT the total "
                              "seawater feed (~2062) used on the Overall sheet."
                     )
                 with h1b:
@@ -2407,13 +2557,13 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
         st.caption(f"{_LEGEND_HTML} &nbsp;— the cards below are all calculated values.",
                    unsafe_allow_html=True)
         kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-        kpi1.metric("GOR", f"{ops_data['GOR']:.2f}", f"{ops_data['GOR'] - SOR_REF['GOR']:+.2f} vs SOR",
-                    help=f"Gain Output Ratio: Gross production / Steam consumption. SOR baseline ({SOR_PERIOD}): {SOR_REF['GOR']:.2f}")
+        kpi1.metric("GOR", f"{ops_data['GOR']:.2f}", f"{ops_data['GOR'] - SOR_REF['GOR']:+.2f} vs SOR" if SOR_REF['GOR'] is not None else None,
+                    help=f"Gain Output Ratio: Gross production / Steam consumption. SOR baseline ({SOR_PERIOD}): {_ref_txt(SOR_REF['GOR'], 2)}")
         kpi2.metric("Gross Production", f"{ops_data['Gross Prod']:.1f} m³/h",
                     f"{ops_data['Gross Prod'] - DESIGN_REF['Gross_Prod']:+.1f} vs design",
                     help="Gross desal water production against the 1000 m³/h design figure.")
         kpi3.metric("1st Effect HTC", f"{ops_data['htc_1st']:.1f} W/m²K",
-                    f"{ops_data['htc_1st'] - HTC_1ST_U_SOR:+.1f} vs SOR",
+                    f"{ops_data['htc_1st'] - HTC_1ST_U_SOR:+.1f} vs SOR" if not sor_pending else None,
                     help="First effect heat transfer coefficient (steam condensation basis)")
         kpi4.metric("Recovery", f"{ops_data['Recovery']:.1f}%",
                     f"{ops_data['Recovery'] - DESIGN_REF['Recovery']:+.1f} vs design",
@@ -2423,6 +2573,8 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
         def color_diff(val):
             try:
                 v = float(val)
+                if sor_pending and pd.isna(v):
+                    return ''
                 color = 'green' if v >= 0 else 'red'
                 return f'color: {color}; font-weight: bold'
             except:
@@ -2432,10 +2584,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             """One row of an SOR comparison table. The SOR figure always comes from SOR_REF so the
             tables, KPI cards and report can never disagree about the baseline."""
             sor = SOR_REF[sor_key]
-            return {"Parameter": param, "UOM": uom, "Design": design, "SOR Base": sor,
+            sor = np.nan if sor is None else sor
+            return {"Parameter": param, "UOM": uom, "Design": unit.design_text.get(sor_key, design), "SOR Base": sor,
                     "Actual": actual, "Difference": actual - sor}
 
-        st.caption(f"SOR baseline: {SOR_PERIOD} (post-cleaning start of run, verified by RIL CTS).")
+        st.caption(f"SOR baseline: {SOR_PERIOD} (post-cleaning start of run, verified by RIL CTS)." if not sor_pending
+                   else f"{unit.name} SOR baseline: pending. Design and actual figures are shown; SOR columns fill in once it is set.")
 
         st.markdown("#### Sea Water")
         df_a = pd.DataFrame([
@@ -2443,7 +2597,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             _sor_row("Pressure", "kg/cm2-g", "2.5", 'SW_Press', get_v('sw_press')),
             _sor_row("Total sea water flow to desal unit", "m3/hr", "2400", 'SW_Total', ops_data['SW Total']),
         ])
-        st.dataframe(df_a.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_a.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}, na_rep="-"), use_container_width=True, hide_index=True)
 
         st.markdown("#### LP Steam")
         df_b = pd.DataFrame([
@@ -2452,7 +2606,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             _sor_row("Motive Steam Inlet Temp.", "°C", "176", 'Steam_Inlet_Temp', get_v('steam_in_t')),
             _sor_row("First Effect Vapour Temp.", "°C", "69", 'Vapour_Temp_1st', get_v('mra_t1')),
         ])
-        st.dataframe(df_b.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.2f}", "Actual": "{:.2f}", "Difference": "{:+.2f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_b.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.2f}", "Actual": "{:.2f}", "Difference": "{:+.2f}"}, na_rep="-"), use_container_width=True, hide_index=True)
 
         st.markdown("#### Cooling Water")
         df_c = pd.DataFrame([
@@ -2460,14 +2614,14 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             _sor_row("Cooling Water Supply Temp", "°C", "32", 'CW_Supply_Temp', get_v('cw_supply')),
             _sor_row("Cooling Water Return Temp", "°C", "41", 'CW_Return_Temp', get_v('cw_return')),
         ])
-        st.dataframe(df_c.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_c.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}, na_rep="-"), use_container_width=True, hide_index=True)
 
         st.markdown("#### Desalinated Water")
         df_d = pd.DataFrame([
             _sor_row("Desal water production", "m3/hr", "1000", 'Desal_Net', ops_data['Desal']),
             _sor_row("Conductivity", "microS/cm", "<15", 'Product_Cond', get_v('p_cond')),
         ])
-        st.dataframe(df_d.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_d.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}, na_rep="-"), use_container_width=True, hide_index=True)
 
         st.markdown("#### Brine Discharge")
         df_e = pd.DataFrame([
@@ -2475,7 +2629,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             _sor_row("Temp.", "°C", "43.5", 'Brine_Temp', ops_data['Brine Out_overall']),
             _sor_row("Pressure", "kg/cm2-g", "6", 'Brine_Press', get_v('brine_press')),
         ])
-        st.dataframe(df_e.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_e.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}, na_rep="-"), use_container_width=True, hide_index=True)
 
         st.markdown("#### Condensate Return")
         df_f = pd.DataFrame([
@@ -2483,7 +2637,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             _sor_row("Temp.", "°C", "70", 'Cond_Temp', get_v('cond_temp')),
             _sor_row("Conductivity", "microS/cm", "<15", 'Cond_Cond', get_v('cond_cond')),
         ])
-        st.dataframe(df_f.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_f.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.1f}", "Actual": "{:.1f}", "Difference": "{:+.1f}"}, na_rep="-"), use_container_width=True, hide_index=True)
 
         st.markdown("#### Plant Capacity Details")
         df_h = pd.DataFrame([
@@ -2499,22 +2653,23 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             _sor_row("Overall delta T(1st eff brine temp - 11th eff brine temp)", "°C", "25", 'DT_Overall', ops_data['dt_overall_simple']),
             _sor_row("Feed temp to cold group", "°C", "40", 'Feed_Cold_Temp', get_v('feed_cold')),
         ])
-        st.dataframe(df_h.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.3f}", "Actual": "{:.3f}", "Difference": "{:+.3f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_h.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.3f}", "Actual": "{:.3f}", "Difference": "{:+.3f}"}, na_rep="-"), use_container_width=True, hide_index=True)
 
         st.markdown("#### Chemical Dosing")
         st.caption("Dosing rate (gm/m³) needs a logged kg-consumption figure for the day; the dosed PPM figure is tracked independently.")
+        _anti_sor, _foam_sor = (np.nan if SOR_REF[k] is None else SOR_REF[k] for k in ('Anti_PPM', 'Foam_PPM'))
         df_i = pd.DataFrame([
-            {"Parameter": "Antiscalant", "UOM": "gm/m3 sea water", "Design": "7", "SOR Base": SOR_REF['Anti_PPM'],
+            {"Parameter": "Antiscalant", "UOM": "gm/m3 sea water", "Design": "7", "SOR Base": _anti_sor,
              "Actual": anti_gm_m3 if has_anti_kg else np.nan,
-             "Difference": (anti_gm_m3 - SOR_REF['Anti_PPM']) if has_anti_kg else np.nan,
+             "Difference": (anti_gm_m3 - _anti_sor) if has_anti_kg else np.nan,
              "Dosed (PPM)": get_v('chem_anti_ppm')},
-            {"Parameter": "Antifoam", "UOM": "gm/m3 sea water", "Design": "0.25", "SOR Base": SOR_REF['Foam_PPM'],
+            {"Parameter": "Antifoam", "UOM": "gm/m3 sea water", "Design": "0.25", "SOR Base": _foam_sor,
              "Actual": foam_gm_m3 if has_foam_kg else np.nan,
-             "Difference": (foam_gm_m3 - SOR_REF['Foam_PPM']) if has_foam_kg else np.nan,
+             "Difference": (foam_gm_m3 - _foam_sor) if has_foam_kg else np.nan,
              "Dosed (PPM)": get_v('chem_foam_ppm')}
         ])
         st.dataframe(
-            df_i.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.2f}", "Actual": "{:.2f}", "Difference": "{:+.2f}", "Dosed (PPM)": "{:.2f}"}, na_rep="No kg data logged"),
+            df_i.style.map(color_diff, subset=['Difference']).format({"SOR Base": "{:.2f}", "Actual": "{:.2f}", "Difference": "{:+.2f}", "Dosed (PPM)": "{:.2f}"}, na_rep="-" if sor_pending else "No kg data logged"),
             use_container_width=True, hide_index=True
         )
         if not has_anti_kg or not has_foam_kg:
@@ -2538,10 +2693,10 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
         )
 
         htc_headline = st.columns(2)
-        _d1 = ops_data['htc_1st'] - HTC_1ST_U_SOR
         htc_headline[0].metric("1st Effect HTC", f"{ops_data['htc_1st']:.1f} W/m²K",
-                               f"{_d1:+.1f} vs SOR ({HTC_1ST_U_SOR:.0f})")
-        htc_headline[1].metric("1st Effect Fouling Rf", f"{ops_data['rf_1st']:.6f}",
+                               f"{ops_data['htc_1st'] - HTC_1ST_U_SOR:+.1f} vs SOR ({HTC_1ST_U_SOR:.0f})"
+                               if not sor_pending else None)
+        htc_headline[1].metric("1st Effect Fouling Rf", "Pending" if sor_pending else f"{ops_data['rf_1st']:.6f}",
                                help="Rf = 1/U_actual − 1/U_SOR. Rising = fouling building up.")
 
         if ops_data['htc_1st'] == 0:
@@ -2584,7 +2739,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
         st.divider()
         st.markdown("#### Fouling Trend")
-        _logs = st.session_state.daily_logs
+        _logs = st.session_state[unit.logs_key]
         if _logs is not None and not _logs.empty and 'Date' in _logs.columns:
             tdf = _logs.copy()
             tdf['Date'] = standardize_dates(tdf['Date'])
@@ -2603,12 +2758,14 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                             x=alt.X('Date:T', title=None),
                             y=alt.Y(f'{metric}:Q', scale=alt.Scale(zero=False), title='W/m²K'),
                             tooltip=['Date:T', f'{metric}:Q'])
-                        rule = alt.Chart(pd.DataFrame({'y': [base]})).mark_rule(
-                            color='red', strokeDash=[4, 4]).encode(y='y:Q')
+                        if base is not None:
+                            rule = alt.Chart(pd.DataFrame({'y': [base]})).mark_rule(
+                                color='red', strokeDash=[4, 4]).encode(y='y:Q')
                         trend = ch.transform_regression('Date', metric).mark_line(
                             color='black', strokeDash=[5, 5])
-                        col.markdown(f"**{metric}** (red = SOR baseline)")
-                        col.altair_chart(ch + rule + trend, use_container_width=True)
+                        col.markdown(f"**{metric}** (red = SOR baseline)" if base is not None
+                                     else f"**{metric}** (SOR baseline pending)")
+                        col.altair_chart(ch + rule + trend if base is not None else ch + trend, use_container_width=True)
                     else:
                         col.info(f"Not enough {metric} history yet.")
             else:
@@ -2675,13 +2832,14 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         st.number_input(f"{param}", key=f"t3_{d['var']}", on_change=sync_var,
                                         args=(d['var'], f"t3_{d['var']}"))
                     _bval = get_v(d['var'])
-                    _bavg = d.get('avg', 0.0)
+                    _bavg = 0.0 if sor_pending else d.get('avg', 0.0)   # these averages are MED-4's
                     if _bavg and _bval:
                         _bdev = (_bval - _bavg) / _bavg * 100
                         _bcol = "#D9822B" if abs(_bdev) > 15 else "#5A6B7B"
                         _btxt = f"<span style='color:{_bcol}'>{_bdev:+.1f}% vs ref {_bavg:g}</span>"
                     else:
-                        _btxt = "<span style='color:#9AA5B1'>no reading</span>"
+                        _btxt = ("<span style='color:#9AA5B1'>reference pending</span>" if sor_pending and _bval
+                                 else "<span style='color:#9AA5B1'>no reading</span>")
                     c_ref.markdown(f"<div style='margin-top:32px'>{_btxt}</div>", unsafe_allow_html=True)
         else:
             st.info("Water analysis is marked as skipped for this date.")
@@ -2696,7 +2854,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
         # Pull this date's chemical record straight from the registry.
         chem_row = {}
-        _logs = st.session_state.daily_logs
+        _logs = st.session_state[unit.logs_key]
         if _logs is not None and not _logs.empty and 'Date' in _logs.columns:
             _lref = _logs.copy()
             _lref['Date'] = standardize_dates(_lref['Date']).dt.strftime('%Y-%m-%d')
@@ -2736,7 +2894,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
         cc1, cc2 = st.columns(2)
         with cc1:
             st.markdown("### Kem Watreat r 3687 — Antiscalant")
-            as_target = SOR_REF['Anti_PPM']  # SOR baseline ppm
+            as_target = _anti_sor  # SOR baseline ppm
             df_as = pd.DataFrame([
                 {"Metric": "Dose Rate (kg/hr)", "Value": as_kghr},
                 {"Metric": "Dose Rate (LPH)", "Value": as_lph},
@@ -2744,7 +2902,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 {"Metric": "SOR Target (ppm)", "Value": as_target},
                 {"Metric": "Deviation vs Target (ppm)", "Value": as_ppm - as_target},
             ])
-            st.dataframe(df_as.style.format({"Value": "{:.3f}"}), use_container_width=True, hide_index=True)
+            st.dataframe(df_as.style.format({"Value": "{:.3f}"}, na_rep="Pending"), use_container_width=True, hide_index=True)
             st.markdown("**Site Stock (kg)**")
             st.dataframe(pd.DataFrame([{
                 "Opening": _cv('AS_Stock_Open'), "Received": _cv('AS_Stock_Recd'),
@@ -2753,7 +2911,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
         with cc2:
             st.markdown("### Kem Antifoam 1795 — Antifoam")
-            af_target = 0.16
+            af_target = np.nan if unit.antifoam_target is None else unit.antifoam_target
             df_af = pd.DataFrame([
                 {"Metric": "Dose Rate (kg/hr)", "Value": af_kghr},
                 {"Metric": "Dose Rate (LPH)", "Value": af_lph},
@@ -2761,7 +2919,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 {"Metric": "SOR Target (ppm)", "Value": af_target},
                 {"Metric": "Deviation vs Target (ppm)", "Value": af_ppm - af_target},
             ])
-            st.dataframe(df_af.style.format({"Value": "{:.3f}"}), use_container_width=True, hide_index=True)
+            st.dataframe(df_af.style.format({"Value": "{:.3f}"}, na_rep="Pending"), use_container_width=True, hide_index=True)
             st.markdown("**Site Stock (kg)**")
             st.dataframe(pd.DataFrame([{
                 "Opening": _cv('AF_Stock_Open'), "Received": _cv('AF_Stock_Recd'),
@@ -2840,15 +2998,20 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             # Design figure shown alongside actual and predicted so the reading is anchored against
             # nameplate as well as against the model.
             k0.metric("Design", f"{DESIGN_REF['Gross_Prod']:.0f} m³/h",
-                      help="Nameplate gross production for MED-4.")
+                      help=f"Nameplate gross production for {unit.name}.")
             k1.metric("Actual Gross SCADA", f"{mra_data['Actual']:.1f} m³/h",
                       f"{mra_data['Actual'] - DESIGN_REF['Gross_Prod']:+.1f} vs design")
             _pred_label = "OLS fallback" if mra_data.get('model_missing') else model_type
-            k2.metric(f"Predicted ({_pred_label})", f"{mra_data['Predicted']:.1f} m³/h",
-                      f"{mra_data['Predicted'] - DESIGN_REF['Gross_Prod']:+.1f} vs design")
+            if mra_pending:
+                k2.metric("Predicted", "Not calibrated")
+            else:
+                k2.metric(f"Predicted ({_pred_label})", f"{mra_data['Predicted']:.1f} m³/h",
+                          f"{mra_data['Predicted'] - DESIGN_REF['Gross_Prod']:+.1f} vs design")
             
             diff_pct = (mra_data['Residual'] / mra_data['Predicted']) * 100 if mra_data['Predicted'] > 0 else 0
-            if diff_pct <= -5.0: 
+            if mra_pending:
+                k3.info(f"No fouling alert: calibrate the {unit.name} model on the Model tab first.")
+            elif diff_pct <= -5.0: 
                 k3.error(f"Residual Gap: {mra_data['Residual']:.1f} TPH ({diff_pct:.1f}%) - Shutdown/Acid Clean Required")
             elif diff_pct <= -4.0: 
                 k3.warning(f"Residual Gap: {mra_data['Residual']:.1f} TPH ({diff_pct:.1f}%) - Optimize Scale Treatment Dosing")
@@ -2871,14 +3034,16 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             m_col3.metric("System GOR", f"{ops_data['GOR']:.2f}", delta=f"{ops_data['GOR'] - 10.5:.2f} from Target" if ops_data['GOR'] < 10.5 else None)
             
             diff_pct = (mra_data['Residual'] / mra_data['Predicted']) * 100 if mra_data['Predicted'] > 0 else 0
-            if diff_pct <= -5.0: 
+            if mra_pending:
+                delta_text, d_color = None, "off"
+            elif diff_pct <= -5.0: 
                 delta_text, d_color = f"{diff_pct:.1f}% (Scaling Critical)", "inverse"
             elif diff_pct <= -4.0: 
                 delta_text, d_color = f"{diff_pct:.1f}% (Deviation Warning)", "inverse"
             else: 
                 delta_text, d_color = f"{diff_pct:.1f}% (Clean Baseline)", "normal"
                 
-            m_col4.metric("Twin MRA Performance Gap", f"{mra_data['Residual']:.1f} TPH", delta=delta_text, delta_color=d_color)
+            m_col4.metric("Twin MRA Performance Gap", "Not calibrated" if mra_pending else f"{mra_data['Residual']:.1f} TPH", delta=delta_text, delta_color=d_color)
             
             st.divider()
             graph_col1, graph_col2 = st.columns(2)
@@ -2918,7 +3083,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             st.markdown("### Record and Commit Log Payload")
             c_pwd, c_save, c_export, c_csv = st.columns([1.5, 1, 1, 1])
             with c_pwd: 
-                pwd_append = st.text_input("Security Key Access", type="password", key="pwd_append", label_visibility="collapsed", placeholder="Enter Master Security Password to Commit")
+                pwd_append = st.text_input("Security Key Access", type="password", key=unit.key("pwd_append"), label_visibility="collapsed", placeholder="Enter Master Security Password to Commit")
             with c_save:
                 if st.button("Save Operational Record", use_container_width=True):
                     if pwd_append == "12345678":
@@ -2987,9 +3152,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         # concat + drop_duplicates(keep='last') did a whole-row replace, which wiped every
                         # column this form doesn't cover (bulk-uploaded HTC inputs, chemical tank/stock
                         # data, Recovery/Conversion, hot/brine residuals) for the date being saved.
-                        st.session_state.daily_logs = upsert_daily_logs(st.session_state.daily_logs, new_log)
+                        st.session_state[unit.logs_key] = upsert_daily_logs(st.session_state[unit.logs_key], new_log)
                         
-                        save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                        save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                         st.success("Operational record successfully integrated into file engine!")
                         time.sleep(1.0)
                         st.rerun()  
@@ -3000,49 +3165,50 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 # report generator inline rebuilt the entire Word document on EVERY script rerun -
                 # i.e. on every keystroke while this tab was open. That was the single heaviest
                 # per-interaction cost in the app and a direct contributor to CPU throttling.
-                if st.button("Generate Word Report (.docx)", use_container_width=True, key="gen_daily_docx"):
+                if st.button("Generate Word Report (.docx)", use_container_width=True, key=unit.key("gen_daily_docx")):
                     with st.spinner("Building report..."):
-                        st.session_state.daily_docx = generate_comprehensive_report(
+                        st.session_state[unit.key('daily_docx')] = generate_comprehensive_report(
                             log_date, ops_data, sor_export_dfs, water_data, chem_data,
                             mra_data, get_v('skip_wq'), get_v('remarks'),
-                            history=st.session_state.daily_logs)
-                        st.session_state.daily_docx_date = log_date_str
-                if st.session_state.get('daily_docx') and st.session_state.get('daily_docx_date') == log_date_str:
-                    st.download_button("Download Word Report", data=st.session_state.daily_docx,
-                                       file_name=f"MED4_ExecutiveReport_{log_date_str}.docx",
+                            history=st.session_state[unit.logs_key], unit=unit)
+                        st.session_state[unit.key('daily_docx_date')] = log_date_str
+                if st.session_state.get(unit.key('daily_docx')) and st.session_state.get(unit.key('daily_docx_date')) == log_date_str:
+                    st.download_button("Download Word Report", data=st.session_state[unit.key('daily_docx')],
+                                       file_name=f"{unit.file_prefix}_ExecutiveReport_{log_date_str}.docx",
                                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                        use_container_width=True)
                 st.caption(f"Report engine {REPORT_VERSION}")
             
             with c_csv:
                 csv_file = generate_daily_csv(log_date, ops_data, water_data, chem_data, mra_data, st.session_state.vars)
-                st.download_button("Export Tabular Values (.csv)", data=csv_file, file_name=f"MED4_DataRecord_{log_date_str}.csv", mime="text/csv", use_container_width=True)
+                st.download_button("Export Tabular Values (.csv)", data=csv_file, file_name=f"{unit.file_prefix}_DataRecord_{log_date_str}.csv", mime="text/csv", use_container_width=True)
 
         with rep_tabs[1]:
             st.markdown("#### Master System Registry Database")
-            display_cols = [c for c in EXACT_DB_COLUMNS if c in st.session_state.daily_logs.columns]
-            edited_db = st.data_editor(st.session_state.daily_logs[display_cols] if not st.session_state.daily_logs.empty else st.session_state.daily_logs, num_rows="dynamic", use_container_width=True)
+            display_cols = [c for c in EXACT_DB_COLUMNS if c in st.session_state[unit.logs_key].columns]
+            edited_db = st.data_editor(st.session_state[unit.logs_key][display_cols] if not st.session_state[unit.logs_key].empty else st.session_state[unit.logs_key], num_rows="dynamic", use_container_width=True,
+                                       key=unit.key("registry_editor") if unit.ns else None)
             c_sync_pwd, c_sync, c_dl = st.columns([2, 1, 1])
             with c_sync_pwd: 
-                pwd_sync = st.text_input("Database Write-Access Password", type="password", key="pwd_sync", label_visibility="collapsed", placeholder="Enter Database Master Password to Save Modifications")
+                pwd_sync = st.text_input("Database Write-Access Password", type="password", key=unit.key("pwd_sync"), label_visibility="collapsed", placeholder="Enter Database Master Password to Save Modifications")
             with c_sync:
                 if st.button("Synchronize Registry", use_container_width=True):
                     if pwd_sync == "12345678":
                         # MASTER DATE FIX: Standardize manually edited database
                         edited_db['Date'] = standardize_dates(edited_db['Date']).dt.strftime('%Y-%m-%d')
-                        st.session_state.daily_logs = edited_db.dropna(subset=['Date']).drop_duplicates(subset=['Date'], keep='last').reset_index(drop=True)
+                        st.session_state[unit.logs_key] = edited_db.dropna(subset=['Date']).drop_duplicates(subset=['Date'], keep='last').reset_index(drop=True)
                         
-                        save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                        save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                         st.success("Master registry records updated successfully!")
                     else: 
                         st.error("System modification credentials failed.")
             with c_dl:
-                st.download_button("Download Database Offline Backup", data=st.session_state.daily_logs.to_csv(index=False).encode('utf-8'), file_name=f"MED4_MasterRegistry_Backup.csv", mime='text/csv', use_container_width=True)
+                st.download_button("Download Database Offline Backup", data=st.session_state[unit.logs_key].to_csv(index=False).encode('utf-8'), file_name=f"{unit.file_prefix}_MasterRegistry_Backup.csv", mime='text/csv', use_container_width=True)
 
             st.divider()
             st.markdown("#### Aggregated Monthly Performance Generator")
-            if not st.session_state.daily_logs.empty:
-                df_logs = st.session_state.daily_logs.copy()
+            if not st.session_state[unit.logs_key].empty:
+                df_logs = st.session_state[unit.logs_key].copy()
                 
                 df_logs['Date'] = standardize_dates(df_logs['Date'])
                 df_logs = df_logs.dropna(subset=['Date'])
@@ -3050,12 +3216,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 month_data = df_logs[(df_logs['Date'].dt.month == log_date.month) & (df_logs['Date'].dt.year == log_date.year)].copy()
                 if not month_data.empty:
                     if st.button("Compile and Generate Monthly Summary (.docx)", use_container_width=True):
-                        monthly_doc = generate_monthly_report(month_data, log_date.strftime('%B'), str(log_date.year))
-                        st.download_button("Download Monthly Briefing Document", data=monthly_doc, file_name=f"MED4_MonthlySummary_{log_date.strftime('%b_%Y')}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                        monthly_doc = generate_monthly_report(month_data, log_date.strftime('%B'), str(log_date.year), unit)
+                        st.download_button("Download Monthly Briefing Document", data=monthly_doc, file_name=f"{unit.file_prefix}_MonthlySummary_{log_date.strftime('%b_%Y')}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
         with rep_tabs[2]:
-            if not st.session_state.daily_logs.empty:
-                df_logs = st.session_state.daily_logs.copy()
+            if not st.session_state[unit.logs_key].empty:
+                df_logs = st.session_state[unit.logs_key].copy()
                 
                 df_logs['Date'] = standardize_dates(df_logs['Date'])
                 df_logs = df_logs.dropna(subset=['Date'])
@@ -3066,6 +3232,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                     
                     df_logs['Actual Production'] = pd.to_numeric(df_logs.get('Gross production', 0), errors='coerce')
                     df_logs['Residual_Val'] = pd.to_numeric(df_logs.get('Residual', 0), errors='coerce')
+                    if unit.require_calibration:
+                        # A blank residual is stored as 0, which would plot as a perfect prediction.
+                        df_logs['Residual_Val'] = df_logs['Residual_Val'].replace(0, np.nan)
                     df_logs['Predicted Production'] = df_logs['Actual Production'] - df_logs['Residual_Val']
                     df_logs['HTC1_Val'] = pd.to_numeric(df_logs.get('1st Effect HTC', 0), errors='coerce')
                     df_logs['GOR_Val'] = pd.to_numeric(df_logs.get('GOR', 0), errors='coerce')
@@ -3076,9 +3245,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                     st.markdown("##### Performance Evaluation Horizon Filter")
                     d_col1, d_col2 = st.columns(2)
                     with d_col1: 
-                        start_date = st.date_input("Start Threshold Date", min_date, key="start_d1")
+                        start_date = st.date_input("Start Threshold Date", min_date, key=unit.key("start_d1"))
                     with d_col2: 
-                        end_date = st.date_input("End Threshold Date", max_date, key="end_d1")
+                        end_date = st.date_input("End Threshold Date", max_date, key=unit.key("end_d1"))
                     
                     mask = (df_logs['Date'].dt.date >= start_date) & (df_logs['Date'].dt.date <= end_date)
                     df_filtered = df_logs.loc[mask]
@@ -3127,7 +3296,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                     st.divider()
                     st.markdown("#### Full Cycle Report (cleaning to cleaning)")
 
-                    _clean_dates = get_cleaning_dates(st.session_state.mra_coef)
+                    _clean_dates = get_cleaning_dates(st.session_state[unit.coef_key])
                     _all_dates = df_logs['Date'].dropna().dt.date.tolist()
 
                     with st.expander("Manage cleaning dates", expanded=not _clean_dates):
@@ -3138,18 +3307,18 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         _cc1, _cc2 = st.columns([2, 1])
                         with _cc1:
                             _new_clean = st.date_input("Cleaning date to add", value=datetime.date.today(),
-                                                       format="DD/MM/YYYY", key="cip_add_date")
+                                                       format="DD/MM/YYYY", key=unit.key("cip_add_date"))
                         with _cc2:
                             st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-                            if st.button("Add cleaning date", use_container_width=True, key="cip_add_btn"):
-                                _upd = dict(st.session_state.mra_coef)
+                            if st.button("Add cleaning date", use_container_width=True, key=unit.key("cip_add_btn")):
+                                _upd = dict(st.session_state[unit.coef_key])
                                 _existing = get_cleaning_dates(_upd)
                                 if _new_clean in _existing:
                                     st.warning("That cleaning date is already recorded.")
                                 else:
                                     _existing.append(_new_clean)
                                     _upd[CLEANING_KEY] = [d.isoformat() for d in sorted(set(_existing))]
-                                    st.session_state.mra_coef = _upd
+                                    st.session_state[unit.coef_key] = _upd
                                     if save_config(db_conn, _upd, LOCAL_CONFIG_FILE):
                                         st.success(f"Cleaning on {_new_clean:%d %b %Y} recorded.")
                                     else:
@@ -3159,12 +3328,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         if _clean_dates:
                             st.caption("Recorded: " + ", ".join(d.strftime('%d %b %Y') for d in _clean_dates))
                             _rm = st.selectbox("Remove a date", ["—"] + [d.isoformat() for d in _clean_dates],
-                                               key="cip_rm_sel")
-                            if _rm != "—" and st.button("Remove", key="cip_rm_btn"):
-                                _upd = dict(st.session_state.mra_coef)
+                                               key=unit.key("cip_rm_sel"))
+                            if _rm != "—" and st.button("Remove", key=unit.key("cip_rm_btn")):
+                                _upd = dict(st.session_state[unit.coef_key])
                                 _upd[CLEANING_KEY] = [d.isoformat() for d in _clean_dates
                                                       if d.isoformat() != _rm]
-                                st.session_state.mra_coef = _upd
+                                st.session_state[unit.coef_key] = _upd
                                 save_config(db_conn, _upd, LOCAL_CONFIG_FILE)
                                 st.rerun()
 
@@ -3178,7 +3347,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                             "Cycle starting from cleaning on",
                             options=list(reversed(_clean_dates)),
                             format_func=lambda d: d.strftime('%d %b %Y'),
-                            key="cip_cycle_sel"
+                            key=unit.key("cip_cycle_sel")
                         )
                         _cs, _ce = resolve_cycle_window(_clean_dates, _cycle_start, _all_dates)
                         _is_current = _cycle_start == _clean_dates[-1]
@@ -3203,13 +3372,13 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         else:
                             _clabel = f"cleaning cycle {_cs:%d %b %Y} to {_ce:%d %b %Y}"
                             try:
-                                _cyc_doc = generate_period_report(_cyc, _clabel, period_kind="Full Cycle")
+                                _cyc_doc = generate_period_report(_cyc, _clabel, period_kind="Full Cycle", unit=unit)
                                 st.download_button(
                                     "Download Full Cycle Report (.docx)",
                                     data=_cyc_doc,
-                                    file_name=f"MED4_FullCycle_{_cs:%Y%m%d}_{_ce:%Y%m%d}.docx",
+                                    file_name=f"{unit.file_prefix}_FullCycle_{_cs:%Y%m%d}_{_ce:%Y%m%d}.docx",
                                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                    use_container_width=True, type="primary", key="cip_cycle_dl"
+                                    use_container_width=True, type="primary", key=unit.key("cip_cycle_dl")
                                 )
                             except Exception as _e:
                                 st.error(f"Full cycle report could not be generated: {_e}")
@@ -3238,11 +3407,11 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         if _is_full_month:
                             _label = start_date.strftime('%B %Y')
                             _kind = "Monthly"
-                            _fname = f"MED4_MonthlyReport_{start_date.strftime('%b_%Y')}.docx"
+                            _fname = f"{unit.file_prefix}_MonthlyReport_{start_date.strftime('%b_%Y')}.docx"
                         else:
                             _label = f"{start_date.strftime('%d %B %Y')} to {end_date.strftime('%d %B %Y')}"
                             _kind = "Period"
-                            _fname = f"MED4_PeriodReport_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.docx"
+                            _fname = f"{unit.file_prefix}_PeriodReport_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}.docx"
 
                         rc1, rc2, rc3 = st.columns(3)
                         rc1.metric("Days in selection", _span_days)
@@ -3265,7 +3434,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                                     "left out."
                                 )
                             try:
-                                _period_doc = generate_period_report(df_filtered, _label, period_kind=_kind)
+                                _period_doc = generate_period_report(df_filtered, _label, period_kind=_kind, unit=unit)
                                 st.download_button(
                                     "Download Performance Report (.docx)",
                                     data=_period_doc,
@@ -3273,7 +3442,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                     use_container_width=True,
                                     type="primary",
-                                    key="lt_period_report_dl"
+                                    key=unit.key("lt_period_report_dl")
                                 )
                             except Exception as _e:
                                 st.error(f"Report could not be generated: {_e}")
@@ -3282,8 +3451,8 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
         with rep_tabs[3]:
             st.markdown("#### Multivariable Cross-Correlation Explorer")
-            if not st.session_state.daily_logs.empty:
-                exp_df = st.session_state.daily_logs.copy()
+            if not st.session_state[unit.logs_key].empty:
+                exp_df = st.session_state[unit.logs_key].copy()
                 
                 exp_df['Date'] = standardize_dates(exp_df['Date'])
                 exp_df = exp_df.dropna(subset=['Date'])
@@ -3294,9 +3463,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                     
                     d_col1, d_col2 = st.columns(2)
                     with d_col1: 
-                        start_date2 = st.date_input("Start Horizon Date", min_date2, key="start_d2")
+                        start_date2 = st.date_input("Start Horizon Date", min_date2, key=unit.key("start_d2"))
                     with d_col2: 
-                        end_date2 = st.date_input("End Horizon Date", max_date2, key="end_d2")
+                        end_date2 = st.date_input("End Horizon Date", max_date2, key=unit.key("end_d2"))
                     
                     mask2 = (exp_df['Date'].dt.date >= start_date2) & (exp_df['Date'].dt.date <= end_date2)
                     exp_df = exp_df.loc[mask2]
@@ -3336,8 +3505,8 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             c_reset, _ = st.columns([1, 1])
             with c_reset:
                 if st.button("Reset to Default Coefficients", use_container_width=True):
-                    st.session_state.mra_coef = MED_MRA_COEF_DEFAULT.copy()
-                    _ok = save_config(db_conn, st.session_state.mra_coef, LOCAL_CONFIG_FILE)
+                    st.session_state[unit.coef_key] = MED_MRA_COEF_DEFAULT.copy()
+                    _ok = save_config(db_conn, st.session_state[unit.coef_key], LOCAL_CONFIG_FILE)
                     if _ok:
                         st.success("Coefficients reset and saved to the cloud sheet.")
                     else:
@@ -3358,8 +3527,11 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             req_cols = ["Date", "Gross production"] + MRA_DB_COLUMNS
             N_PREDICTORS = N_MRA_PREDICTORS
 
-            if not bool(st.session_state.mra_coef.get("calibrated", 0)):
+            if not bool(st.session_state[unit.coef_key].get("calibrated", 0)):
                 st.warning(
+                    f"**The {unit.name} model has not been calibrated yet.** Predictions and fouling alerts stay off "
+                    f"until you calibrate below against {unit.name}'s own post-cleaning data."
+                    if unit.require_calibration else
                     f"**This model has not been calibrated yet.** It is running on a provisional "
                     f"coefficient set: the six inputs carried over from the previous model keep their "
                     f"old values, and the four new inputs ({', '.join(MRA_LABELS[4:5] + MRA_LABELS[7:])}) "
@@ -3370,7 +3542,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             calib_src = st.radio(
                 "Calibration data source",
                 ["Historical data after a cleaning", "Upload a CSV"],
-                horizontal=True, key="calib_source"
+                horizontal=True, key=unit.key("calib_source")
             )
 
             uploaded_file = None
@@ -3380,19 +3552,19 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 with cc1:
                     clean_date = st.date_input(
                         "Last cleaning date", value=datetime.date.today() - datetime.timedelta(days=90),
-                        format="DD/MM/YYYY", key="calib_clean_date",
+                        format="DD/MM/YYYY", key=unit.key("calib_clean_date"),
                         help="Calibration uses operating data starting the day after this cleaning."
                     )
                 with cc2:
                     window_days = st.selectbox(
-                        "Window", [30, 60, 90, 120, 180, 365], index=3, key="calib_window",
+                        "Window", [30, 60, 90, 120, 180, 365], index=3, key=unit.key("calib_window"),
                         help="Days of post-cleaning data to calibrate on. The model now fits "
                              f"{N_MRA_PREDICTORS} inputs, so roughly {N_MRA_PREDICTORS * 10} usable "
                              "rows are needed for a stable fit - noticeably more than the previous "
                              "7-input model required."
                     )
 
-                hist = st.session_state.daily_logs
+                hist = st.session_state[unit.logs_key]
                 if hist is None or hist.empty or 'Date' not in hist.columns:
                     st.info("No historical data in the registry yet.")
                 else:
@@ -3450,9 +3622,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                             uploaded_file = io.StringIO(sel.to_csv(index=False))
             else:
                 template_df = pd.DataFrame(columns=req_cols)
-                st.download_button(label="Download Training Template", data=template_df.to_csv(index=False).encode('utf-8'), file_name='MED4_ML_CalibrationTemplate.csv', mime='text/csv')
+                st.download_button(label="Download Training Template", data=template_df.to_csv(index=False).encode('utf-8'), file_name=f'{unit.file_prefix}_ML_CalibrationTemplate.csv', mime='text/csv')
                 st.divider()
-                uploaded_file = st.file_uploader("Upload Training Data", type=["csv"], key="mra_trainer")
+                uploaded_file = st.file_uploader("Upload Training Data", type=["csv"], key=unit.key("mra_trainer"))
             
             if uploaded_file is not None:
                 try:
@@ -3613,7 +3785,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                                     new_coefs["fit_method"] = selected_model
                                     if selected_model == "Ridge (Penalised Linear)":
                                         new_coefs["calib_r2"] = float(r2_ridge)
-                                    st.session_state.mra_coef = new_coefs
+                                    st.session_state[unit.coef_key] = new_coefs
                                     _ok = save_config(db_conn, new_coefs, LOCAL_CONFIG_FILE)
                                 else:
                                     target_m = model_rf if selected_model == "Random Forest" else model_xgb
@@ -3627,7 +3799,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                                     ai_coefs["fit_method"] = selected_model
                                     for _i, _k in enumerate(MRA_COEF_KEYS):
                                         ai_coefs[f"AI_{_k}"] = float(target_m.feature_importances_[_i])
-                                    st.session_state.mra_coef = ai_coefs
+                                    st.session_state[unit.coef_key] = ai_coefs
                                     _ok = save_config(db_conn, ai_coefs, LOCAL_CONFIG_FILE)
                                     # Persist the fitted model itself so it survives container restarts.
                                     _blob_ok = save_model_blob(db_conn, target_m, LOCAL_CONFIG_FILE, AI_MODEL_FILE)
@@ -3682,7 +3854,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             upload, which shares most of these readings). HTC is only left blank when a value is
             available NOWHERE - not merely because it was absent from this one file.
             mapping: {htc_column_in_this_file: master_registry_column}"""
-            logs = st.session_state.daily_logs
+            logs = st.session_state[unit.logs_key]
             if logs is None or logs.empty or 'Date' not in logs.columns:
                 return d, []
             ref = logs.copy()
@@ -3716,12 +3888,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 "from the raw readings - the versions of those columns already in your sheet are ignored."
             )
             st.download_button(
-                "Download Operational Template", key='dl_op',
-                data=pd.DataFrame(columns=OPERATIONAL_BULK_HEADERS).to_csv(index=False).encode('utf-8'),
-                file_name='MED4_Operational_Template.csv', mime='text/csv'
+                "Download Operational Template", key=unit.key("dl_op"),
+                data=pd.DataFrame(columns=list(unit.op_headers or OPERATIONAL_BULK_HEADERS)).to_csv(index=False).encode('utf-8'),
+                file_name=f'{unit.file_prefix}_Operational_Template.csv', mime='text/csv'
             )
             st.divider()
-            op_file = st.file_uploader("Upload Operational Data CSV", type=["csv"], key="op_up")
+            op_file = st.file_uploader("Upload Operational Data CSV", type=["csv"], key=unit.key("op_up"))
 
             if op_file is not None:
                 try:
@@ -3754,6 +3926,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         'Antiscalant residual (Brine)': 'Anti_PPM_Brine',
                         'Unnamed: 27': 'Anti_PPM_Hot', 'Unnamed: 28': 'Anti_PPM_Brine',
                         'Remarks': 'Remarks', 'REMARKS': 'Remarks',
+                        **({'Motiv Steam Temp': 'Steam Inlet Temp', **unit.op_extra_columns} if unit is not MED4 else {}),
                     }, inplace=True)
 
                     op_inputs = [
@@ -3763,7 +3936,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         'Steam Inlet Temp', 'Brine Discharge Temp', 'Sea Water cond I/L temp',
                         'Sea Water Condenser O/L Temp', 'CW supply', 'CW Return', 'Gross production',
                         '11th Effect Brine Temp', 'Anti_PPM_Cold', 'Anti_PPM_Hot', 'Anti_PPM_Brine',
-                    ]
+                    ] + list(unit.op_extra_columns.values())
                     d = _clean_num(d, op_inputs)
                     d['Date'] = standardize_dates(d['Date']).dt.strftime('%Y-%m-%d')
                     d = d.dropna(subset=['Date'])
@@ -3795,12 +3968,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         st.dataframe(ready.style.format(precision=2), use_container_width=True, hide_index=True)
 
                         cp, cs = st.columns([2, 2])
-                        pw = cp.text_input("Password", type="password", key="pw_op",
+                        pw = cp.text_input("Password", type="password", key=unit.key("pw_op"),
                                            label_visibility="collapsed", placeholder="Master password to sync")
-                        if cs.button("Update Database (Operational)", use_container_width=True, key="b_op"):
+                        if cs.button("Update Database (Operational)", use_container_width=True, key=unit.key("b_op")):
                             if pw == "12345678":
-                                st.session_state.daily_logs = upsert_daily_logs(st.session_state.daily_logs, ready)
-                                save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                                st.session_state[unit.logs_key] = upsert_daily_logs(st.session_state[unit.logs_key], ready)
+                                save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                                 st.success("Operational data synced. HTC and Water Quality untouched.")
                                 time.sleep(1.2); st.rerun()
                             elif pw != "":
@@ -3818,21 +3991,21 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             )
             st.info(
                 "**Column meanings on this sheet** (they differ from the Overall-HTC sheet):\n\n"
-                "- **Feed flow** = feed to the 1st effect (~514 m³/hr), tag Z711FIT424\n"
+                "- **Feed flow** = feed to the 1st effect (~514 m³/hr), tag " + unit.tags['htc1_feed_flow'] + "\n"
                 "- **Feed Temp** = *average brine temp of effects 4, 5, 6 and 7* (~49 °C) - this is the cold-side reference, not a seawater temp\n"
-                "- **Brine Temp** = 1st effect brine temp (~66 °C), tag Z711TIT401\n"
-                "- **1st effect vapor temp** = ~69 °C, tag Z711TIT414\n"
-                "- **Condensate temperature** = ~75 °C, tag Z711TIT415\n"
+                "- **Brine Temp** = 1st effect brine temp (~66 °C), tag " + unit.tags['mra_bt1'] + "\n"
+                "- **1st effect vapor temp** = ~69 °C, tag " + unit.tags['mra_t1'] + "\n"
+                "- **Condensate temperature** = ~75 °C, tag " + unit.tags['cond_temp'] + "\n"
                 "- **Heat Transfer Area** = 12,950 m² (leave blank to use this default)\n\n"
                 "ΔT1 = vapor − brine · ΔT2 = condensate − Feed Temp(eff 4-7)"
             )
             st.download_button(
-                "Download 1st Effect HTC Template", key='dl_h1',
+                "Download 1st Effect HTC Template", key=unit.key("dl_h1"),
                 data=pd.DataFrame(columns=HTC_1ST_BULK_HEADERS).to_csv(index=False).encode('utf-8'),
-                file_name='MED4_1stEffect_HTC_Template.csv', mime='text/csv'
+                file_name=f'{unit.file_prefix}_1stEffect_HTC_Template.csv', mime='text/csv'
             )
             st.divider()
-            h1_file = st.file_uploader("Upload 1st Effect HTC CSV", type=["csv"], key="h1_up")
+            h1_file = st.file_uploader("Upload 1st Effect HTC CSV", type=["csv"], key=unit.key("h1_up"))
 
             if h1_file is not None:
                 try:
@@ -3900,7 +4073,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         # Rf = 1/U_actual - 1/U_SOR_baseline   (sheet col AC)
                         d['HTC1_Rf'] = np.where(
                             d['1st Effect HTC'] > 0,
-                            (1 / d['1st Effect HTC']) - (1 / HTC_1ST_U_SOR), np.nan
+                            (1 / d['1st Effect HTC']) - (np.nan if sor_pending else 1 / HTC_1ST_U_SOR), np.nan
                         )
                         d['Area_1st'] = d['HTC1_Area']
 
@@ -3917,12 +4090,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         st.dataframe(ready.style.format(precision=2), use_container_width=True, hide_index=True)
 
                         cp, cs = st.columns([2, 2])
-                        pw = cp.text_input("Password", type="password", key="pw_h1",
+                        pw = cp.text_input("Password", type="password", key=unit.key("pw_h1"),
                                            label_visibility="collapsed", placeholder="Master password to sync")
-                        if cs.button("Update Database (1st Effect HTC)", use_container_width=True, key="b_h1"):
+                        if cs.button("Update Database (1st Effect HTC)", use_container_width=True, key=unit.key("b_h1")):
                             if pw == "12345678":
-                                st.session_state.daily_logs = upsert_daily_logs(st.session_state.daily_logs, ready)
-                                save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                                st.session_state[unit.logs_key] = upsert_daily_logs(st.session_state[unit.logs_key], ready)
+                                save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                                 st.success("1st Effect HTC synced. Operational and Water Quality untouched.")
                                 time.sleep(1.2); st.rerun()
                             elif pw != "":
@@ -3941,11 +4114,11 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
 
             st.markdown("##### Feed & Brine Water Analysis")
             st.download_button(
-                "Download Feed & Brine Template", key='dl_fb',
+                "Download Feed & Brine Template", key=unit.key("dl_fb"),
                 data=pd.DataFrame(columns=FEEDBRINE_BULK_HEADERS).to_csv(index=False).encode('utf-8'),
-                file_name='MED4_FeedBrine_Template.csv', mime='text/csv'
+                file_name=f'{unit.file_prefix}_FeedBrine_Template.csv', mime='text/csv'
             )
-            fb_file = st.file_uploader("Upload Feed & Brine Analysis CSV", type=["csv"], key="fb_up")
+            fb_file = st.file_uploader("Upload Feed & Brine Analysis CSV", type=["csv"], key=unit.key("fb_up"))
 
             if fb_file is not None:
                 try:
@@ -3990,12 +4163,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         st.dataframe(ready.style.format(precision=2), use_container_width=True, hide_index=True)
 
                         cp, cs = st.columns([2, 2])
-                        pw = cp.text_input("Password", type="password", key="pw_fb",
+                        pw = cp.text_input("Password", type="password", key=unit.key("pw_fb"),
                                            label_visibility="collapsed", placeholder="Master password to sync")
-                        if cs.button("Update Database (Feed & Brine)", use_container_width=True, key="b_fb"):
+                        if cs.button("Update Database (Feed & Brine)", use_container_width=True, key=unit.key("b_fb")):
                             if pw == "12345678":
-                                st.session_state.daily_logs = upsert_daily_logs(st.session_state.daily_logs, ready)
-                                save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                                st.session_state[unit.logs_key] = upsert_daily_logs(st.session_state[unit.logs_key], ready)
+                                save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                                 st.success("Feed & Brine analysis synced.")
                                 time.sleep(1.2); st.rerun()
                             elif pw != "":
@@ -4006,11 +4179,11 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             st.divider()
             st.markdown("##### Desal (Product) Analysis")
             st.download_button(
-                "Download Desal Analysis Template", key='dl_ds',
+                "Download Desal Analysis Template", key=unit.key("dl_ds"),
                 data=pd.DataFrame(columns=DESAL_BULK_HEADERS).to_csv(index=False).encode('utf-8'),
-                file_name='MED4_Desal_Template.csv', mime='text/csv'
+                file_name=f'{unit.file_prefix}_Desal_Template.csv', mime='text/csv'
             )
-            ds_file = st.file_uploader("Upload Desal Analysis CSV", type=["csv"], key="ds_up")
+            ds_file = st.file_uploader("Upload Desal Analysis CSV", type=["csv"], key=unit.key("ds_up"))
 
             if ds_file is not None:
                 try:
@@ -4043,12 +4216,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         st.dataframe(ready.style.format(precision=2), use_container_width=True, hide_index=True)
 
                         cp, cs = st.columns([2, 2])
-                        pw = cp.text_input("Password", type="password", key="pw_ds",
+                        pw = cp.text_input("Password", type="password", key=unit.key("pw_ds"),
                                            label_visibility="collapsed", placeholder="Master password to sync")
-                        if cs.button("Update Database (Desal Analysis)", use_container_width=True, key="b_ds"):
+                        if cs.button("Update Database (Desal Analysis)", use_container_width=True, key=unit.key("b_ds")):
                             if pw == "12345678":
-                                st.session_state.daily_logs = upsert_daily_logs(st.session_state.daily_logs, ready)
-                                save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                                st.session_state[unit.logs_key] = upsert_daily_logs(st.session_state[unit.logs_key], ready)
+                                save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                                 st.success("Desal product analysis synced.")
                                 time.sleep(1.2); st.rerun()
                             elif pw != "":
@@ -4072,12 +4245,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                 "PPM uses the seawater feed already stored for that date from the Operational upload."
             )
             st.download_button(
-                "Download Chemical Doses Template", key='dl_chem',
+                "Download Chemical Doses Template", key=unit.key("dl_chem"),
                 data=pd.DataFrame(columns=CHEM_BULK_HEADERS).to_csv(index=False).encode('utf-8'),
-                file_name='MED4_ChemicalDoses_Template.csv', mime='text/csv'
+                file_name=f'{unit.file_prefix}_ChemicalDoses_Template.csv', mime='text/csv'
             )
             st.divider()
-            chem_file = st.file_uploader("Upload Chemical Doses CSV", type=["csv"], key="chem_up")
+            chem_file = st.file_uploader("Upload Chemical Doses CSV", type=["csv"], key=unit.key("chem_up"))
 
             if chem_file is not None:
                 try:
@@ -4108,7 +4281,7 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         # Pull the seawater feed already stored for each date (from Operational upload)
                         # so PPM is computed against the real feed rather than a guess.
                         feed_map = {}
-                        logs = st.session_state.daily_logs
+                        logs = st.session_state[unit.logs_key]
                         if logs is not None and not logs.empty and 'Date' in logs.columns:
                             ref = logs.copy()
                             ref['Date'] = standardize_dates(ref['Date']).dt.strftime('%Y-%m-%d')
@@ -4154,12 +4327,12 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                         st.dataframe(ready[show_cols].style.format(precision=3), use_container_width=True, hide_index=True)
 
                         cp, cs = st.columns([2, 2])
-                        pw = cp.text_input("Password", type="password", key="pw_chem",
+                        pw = cp.text_input("Password", type="password", key=unit.key("pw_chem"),
                                            label_visibility="collapsed", placeholder="Master password to sync")
-                        if cs.button("Update Database (Chemical Doses)", use_container_width=True, key="b_chem"):
+                        if cs.button("Update Database (Chemical Doses)", use_container_width=True, key=unit.key("b_chem")):
                             if pw == "12345678":
-                                st.session_state.daily_logs = upsert_daily_logs(st.session_state.daily_logs, ready)
-                                save_database(db_conn, st.session_state.daily_logs, LOCAL_DB_FILE)
+                                st.session_state[unit.logs_key] = upsert_daily_logs(st.session_state[unit.logs_key], ready)
+                                save_database(db_conn, st.session_state[unit.logs_key], LOCAL_DB_FILE)
                                 st.success("Chemical dosing synced. Operational, HTC and Water Quality untouched.")
                                 time.sleep(1.2); st.rerun()
                             elif pw != "":

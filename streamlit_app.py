@@ -62,7 +62,7 @@ RO_AI_MODEL_FILE = "ro_mra_ai_model.pkl"
 # its own copy, which had already drifted (it carried a "Steam_Temp" term the MED suite never used).
 # A stale copy here would be loaded straight into session state as the fallback config and silently
 # feed the wrong predictor set into the live prediction.
-from med_suite import MED_MRA_COEF_DEFAULT
+from med_suite import MED_MRA_COEF_DEFAULT, MED_UNITS, MED4
 MRA_COEF_2014 = MED_MRA_COEF_DEFAULT
 
 RO_MRA_COEF_BASE = {
@@ -93,6 +93,67 @@ def init_db_connection():
         except: pass
     return {"type": "local", "client": None, "spreadsheet": None}
 
+# MED units other than MED-4 keep their data in tabs of their own in the same workbook. MED-4 stays on
+# the first sheet, handled exactly as before.
+UNIT_DATA_TABS = {u.db_file: f"{u.file_prefix}_Data" for u in MED_UNITS.values() if u is not MED4}
+UNIT_CONFIG_FILES = {u.config_file for u in MED_UNITS.values() if u is not MED4}
+
+
+def _cloud_expected():
+    return GSPREAD_INSTALLED and "gcp_service_account" in st.secrets
+
+
+def load_unit_database(db, target_file):
+    """Read a unit's data tab. Returns (records, ok).
+
+    ok=False means the data could not be READ, which is different from there being none yet. The caller
+    must block saving in that case, or an empty table would be written over the stored records.
+    """
+    if db["type"] != "cloud":
+        if _cloud_expected():
+            return pd.DataFrame(), False
+        return (pd.read_csv(target_file) if os.path.exists(target_file) else pd.DataFrame()), True
+    try:
+        records = db["spreadsheet"].worksheet(UNIT_DATA_TABS[target_file]).get_all_records()
+        return pd.DataFrame(records), True
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame(), True          # nothing saved for this unit yet
+    except Exception:
+        return pd.DataFrame(), False
+
+
+def _save_unit_database(db, df, target_file):
+    """Write a unit's data tab. Returns False if the cloud sheet was expected but not updated.
+
+    Old rows are blanked and new ones written in a single request, so a dropped connection leaves the
+    previous data in place rather than an empty tab.
+    """
+    if db["type"] != "cloud":
+        if _cloud_expected():
+            return False
+        df.to_csv(target_file, index=False)
+        return True
+    try:
+        title = UNIT_DATA_TABS[target_file]
+        rows = [df.columns.values.tolist()] + df.values.tolist()
+        n_rows, n_cols = len(rows), len(rows[0])
+        try:
+            ws = db["spreadsheet"].worksheet(title)
+            old = ws.get_all_values()
+        except gspread.exceptions.WorksheetNotFound:
+            ws = db["spreadsheet"].add_worksheet(title=title, rows=max(1000, n_rows + 200), cols=max(150, n_cols + 20))
+            old = []
+        if n_rows > ws.row_count or n_cols > ws.col_count:
+            ws.resize(rows=max(ws.row_count, n_rows + 200), cols=max(ws.col_count, n_cols + 20))
+        width = max([n_cols] + [len(row) for row in old])
+        rows = [row + [""] * (width - len(row)) for row in rows]
+        rows += [[""] * width for _ in range(len(old) - len(rows))]
+        ws.update(rows)
+        return True
+    except Exception:
+        return False
+
+
 def load_database(db, target_file=LOCAL_DB_FILE):
     if db["type"] == "cloud" and target_file == LOCAL_DB_FILE:
         try:
@@ -114,6 +175,8 @@ def save_database(db, df, target_file=LOCAL_DB_FILE):
         parsed = pd.to_datetime(df['Date'], format='%Y-%m-%d', errors='coerce')
         parsed = parsed.fillna(pd.to_datetime(df['Date'], errors='coerce', dayfirst=True))
         df['Date'] = parsed.dt.strftime('%Y-%m-%d')
+    if target_file in UNIT_DATA_TABS:
+        return _save_unit_database(db, df.astype(object).where(df.notna(), 0), target_file)
     df = df.fillna(0)
     if db["type"] == "cloud" and target_file == LOCAL_DB_FILE:
         try:
@@ -129,6 +192,7 @@ def save_database(db, df, target_file=LOCAL_DB_FILE):
 CONFIG_TAB_NAMES = {
     LOCAL_CONFIG_FILE: "MED_Calibration",
     RO_LOCAL_CONFIG_FILE: "RO_Calibration",
+    **{u.config_file: f"{u.file_prefix}_Calibration" for u in MED_UNITS.values() if u is not MED4},
 }
 
 def _get_config_tab(db, target_file, create=False):
@@ -208,6 +272,8 @@ def save_config(db, coef_dict, target_file=LOCAL_CONFIG_FILE):
                 except (ValueError, TypeError):
                     merged[key] = raw
         except Exception:
+            if target_file in UNIT_CONFIG_FILES:
+                return False      # cannot merge with what cannot be read; do not replace it
             merged = {}
     if not merged and os.path.exists(target_file):
         try:
@@ -242,6 +308,7 @@ def save_config(db, coef_dict, target_file=LOCAL_CONFIG_FILE):
 MODEL_TAB_NAMES = {
     LOCAL_CONFIG_FILE: "MED_Model_Store",
     RO_LOCAL_CONFIG_FILE: "RO_Model_Store",
+    **{u.config_file: f"{u.file_prefix}_Model_Store" for u in MED_UNITS.values() if u is not MED4},
 }
 _MODEL_CHUNK = 40000
 
@@ -400,6 +467,16 @@ if 'daily_logs' not in st.session_state: st.session_state.daily_logs = load_data
 if 'ro_daily_logs' not in st.session_state: st.session_state.ro_daily_logs = load_database(db_conn, RO_LOCAL_DB_FILE)
 
 if 'mra_coef' not in st.session_state: st.session_state.mra_coef = load_config(db_conn, LOCAL_CONFIG_FILE, MRA_COEF_2014)
+# Other MED units, each under its own session keys. A failed read is flagged so the suite can lock saving.
+for _u in MED_UNITS.values():
+    if _u is MED4:
+        continue
+    if _u.logs_key not in st.session_state:
+        _records, _ok = load_unit_database(db_conn, _u.db_file)
+        st.session_state[_u.logs_key] = _records
+        st.session_state[f"load_failed:{_u.db_file}"] = not _ok
+    if _u.coef_key not in st.session_state:
+        st.session_state[_u.coef_key] = load_config(db_conn, _u.config_file, MRA_COEF_2014)
 if 'ro_mra_coef' not in st.session_state: st.session_state.ro_mra_coef = load_config(db_conn, RO_LOCAL_CONFIG_FILE, RO_MRA_COEF_BASE)
 
 if "messages" not in st.session_state:
@@ -513,9 +590,11 @@ def main():
     def _sync_nav():
         st.session_state.utility_choice = st.session_state.nav_select
 
-    def _go_to(target):
+    def _go_to(target, med_unit=None):
         st.session_state.utility_choice = target
         st.session_state.nav_select = target
+        if med_unit:
+            st.session_state.med_unit_choice = st.session_state.med_unit_select = med_unit
 
     st.sidebar.selectbox(
         "Select System", nav_options,
@@ -529,11 +608,15 @@ def main():
         st.markdown("Central monitoring platform for Reliance utility systems. Select a system to open its full interface.")
         st.markdown("---")
 
-        # --- MED summary from the registry ---
-        med_status, med_kpis = "No Data", {}
-        try:
-            if not st.session_state.daily_logs.empty:
-                logs = st.session_state.daily_logs.copy()
+        # --- MED summary from each unit's registry ---
+        def _med_summary(unit):
+            med_status, med_kpis = "No Data", {}
+            if st.session_state.get(f"load_failed:{unit.db_file}"):
+                return "Data Not Loaded", med_kpis
+            try:
+                if st.session_state[unit.logs_key].empty:
+                    return med_status, med_kpis
+                logs = st.session_state[unit.logs_key].copy()
                 # Registry dates are stored ISO (YYYY-MM-DD), so parse ISO first. Using dayfirst=True on
                 # an ISO string drops any day-of-month > 12 as NaT (which made 'latest' wrongly settle on
                 # the 12th) and swaps day/month for day <= 12. Only fall back to a dayfirst guess for any
@@ -562,8 +645,13 @@ def main():
                 med_status = ("Attention Required" if med_diff <= -5.0
                               else "Minor Deviation" if med_diff <= -4.0
                               else "Good Working Condition")
-        except Exception:
-            med_status = "Data Format Error"
+                # A blank residual is stored as 0. Until the unit's model is calibrated that is "not
+                # assessed", so it must not be reported as good condition.
+                if unit.require_calibration and _mnum('Residual') == 0:
+                    med_status = "Baseline Pending"
+            except Exception:
+                med_status = "Data Format Error"
+            return med_status, med_kpis
 
         # --- RO summary from the registry ---
         ro_status, ro_kpis = "No Data", {}
@@ -621,26 +709,28 @@ def main():
             )
             return f'<div style="display:flex; gap:14px; flex-wrap:wrap;">{cells}</div>'
 
-        col_med, col_ro = st.columns(2, gap="large")
+        *med_cols, col_ro = st.columns(len(MED_UNITS) + 1, gap="large")
 
-        with col_med:
-            if med_kpis:
-                body = _kpi_row([
-                    ("Gross Prod.", f"{med_kpis['gross']:.0f} m³/h"),
-                    ("GOR", f"{med_kpis['gor']:.2f}"),
-                    ("1st Effect HTC", f"{med_kpis['htc_1st']:.1f} W/m²K"),
-                    ("Recovery", f"{med_kpis['recovery']:.1f}%"),
-                ])
-                subtitle = f"Unit MED-4  ·  as of {med_kpis['date']}"
-            else:
-                body = '<div style="font-size:13px; color:#7A8A99;">No data loaded yet. Open the suite to upload plant data.</div>'
-                subtitle = "Unit MED-4"
-            st.markdown(tile_css.format(
-                band=_status_color(med_status), title="Multi-Effect Distillation (MED)",
-                subtitle=subtitle, status=med_status, body=body), unsafe_allow_html=True)
-            st.write("")
-            st.button("Open MED-4 Suite", use_container_width=True, key="open_med", type="primary",
-                      on_click=_go_to, args=("Multi-Effect Distillation (MED)",))
+        for med_col, _unit in zip(med_cols, MED_UNITS.values()):
+            with med_col:
+                med_status, med_kpis = _med_summary(_unit)
+                if med_kpis:
+                    body = _kpi_row([
+                        ("Gross Prod.", f"{med_kpis['gross']:.0f} m³/h"),
+                        ("GOR", f"{med_kpis['gor']:.2f}"),
+                        ("1st Effect HTC", f"{med_kpis['htc_1st']:.1f} W/m²K"),
+                        ("Recovery", f"{med_kpis['recovery']:.1f}%"),
+                    ])
+                    subtitle = f"Unit {_unit.name}  ·  as of {med_kpis['date']}"
+                else:
+                    body = '<div style="font-size:13px; color:#7A8A99;">No data loaded yet. Open the suite to upload plant data.</div>'
+                    subtitle = f"Unit {_unit.name}"
+                st.markdown(tile_css.format(
+                    band=_status_color(med_status), title=f"Multi-Effect Distillation ({_unit.name})",
+                    subtitle=subtitle, status=med_status, body=body), unsafe_allow_html=True)
+                st.write("")
+                st.button(f"Open {_unit.name} Suite", use_container_width=True, key=f"open_med{_unit.number if _unit is not MED4 else ''}", type="primary",
+                          on_click=_go_to, args=("Multi-Effect Distillation (MED)", _unit.name))
 
         with col_ro:
             if ro_kpis:
