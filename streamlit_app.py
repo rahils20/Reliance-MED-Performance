@@ -12,6 +12,30 @@ import re
 import gzip
 import base64
 import pickle
+import importlib
+import sys
+import threading
+
+def _use_current_code(*names):
+    """Load these modules, reloading any whose file changed since it was loaded.
+
+    After an update Streamlit Cloud re-runs this file but can keep the old modules in memory. The two
+    then disagree and the app stops with an ImportError until somebody reboots it.
+    """
+    with sys.__dict__.setdefault("_med_reload_lock", threading.Lock()):
+        for name in names:
+            loaded = name in sys.modules
+            mod = importlib.import_module(name)
+            try:
+                stamp = os.path.getmtime(mod.__file__)
+            except (OSError, TypeError):
+                continue        # packaged desktop build: no source file to compare
+            if loaded and getattr(mod, "_source_stamp", None) != stamp:
+                mod = importlib.reload(mod)
+            mod._source_stamp = stamp
+
+_use_current_code("med_units", "med_suite")      # med_suite imports med_units, so that goes first
+
 from calculator_tab import show_matrix_calculator
 from projection_engine import UtilityProjectionEngine
 from med_suite import render_med_suite
