@@ -1,3 +1,4 @@
+import threading
 import streamlit as st
 import datetime
 import pandas as pd
@@ -95,6 +96,64 @@ def upsert_daily_logs(existing_df, new_df):
     # (including entire columns it doesn't cover) falls back to whatever existing_df already had.
     merged = new_df.combine_first(existing_df)
     return merged.reset_index()
+
+
+# One save at a time across every open session: they all run in one process, and this module is imported
+# once, so the lock is shared. It covers the read-merge-write below.
+SAVE_LOCK = threading.Lock()
+
+
+def _cell(v):
+    """Comparable form of a registry cell. The sheet stores blanks as 0, so blank and 0 are equal."""
+    if v is None or (isinstance(v, float) and v != v):
+        return 0.0
+    try:
+        return round(float(str(v).replace(',', '').strip() or 0), 9)
+    except ValueError:
+        return str(v).strip()
+
+
+def merge_session_changes(baseline, session, stored):
+    """Apply what THIS session changed to what is stored NOW, so saves from other sessions survive.
+
+    baseline: the registry as this session last loaded or saved it
+    session:  the registry as it stands in this session, including the change being saved
+    stored:   the registry read from the sheet a moment ago
+
+    Only cells that differ between baseline and session are written over the stored ones. Rows the
+    session removed are removed; rows somebody else added or removed stay that way. Columns the session
+    does not carry (the registry editor shows a subset) are left as stored.
+    """
+    def by_date(df):
+        if df is None or df.empty or 'Date' not in df.columns:
+            return [], {}
+        df = df.copy()
+        df['Date'] = standardize_dates(df['Date']).dt.strftime('%Y-%m-%d')
+        df = df.dropna(subset=['Date']).drop_duplicates(subset=['Date'], keep='last').set_index('Date')
+        return list(df.columns), df.astype(object).to_dict('index')
+
+    base_cols, base = by_date(baseline)
+    my_cols, mine = by_date(session)
+    their_cols, theirs = by_date(stored)
+
+    if not theirs:
+        their_cols, theirs = base_cols, base    # the sheet was emptied: restore from what we last saw
+
+    out = {d: dict(row) for d, row in theirs.items() if d in mine or d not in base}
+    for d, row in mine.items():
+        old = base.get(d)
+        changed = [c for c, v in row.items() if _cell(v) != _cell((old or {}).get(c))]
+        if d not in out:
+            if old is None or changed:
+                out[d] = {**(old or {}), **row}
+            continue
+        for c, v in row.items():
+            if c in changed or _cell(v) == _cell(out[d].get(c)):
+                out[d][c] = v
+    cols = my_cols + [c for c in their_cols if c not in my_cols]
+    dates = sorted(out)
+    return pd.DataFrame({'Date': dates, **{c: [out[d].get(c, np.nan) for d in dates] for c in cols}})
+
 
 # Readings the Operational bulk sheet has no column for, so the only way they reach the registry is
 # by being typed in on the Inputs tab and saved. Before this existed they lived only in the session:
@@ -3187,7 +3246,10 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
             st.markdown("#### Master System Registry Database")
             display_cols = [c for c in EXACT_DB_COLUMNS if c in st.session_state[unit.logs_key].columns]
             edited_db = st.data_editor(st.session_state[unit.logs_key][display_cols] if not st.session_state[unit.logs_key].empty else st.session_state[unit.logs_key], num_rows="dynamic", use_container_width=True,
-                                       key=unit.key("registry_editor") if unit.ns else None)
+                                       key=(unit.key(f"registry_editor_{pd.util.hash_pandas_object(st.session_state[unit.logs_key].astype(str)).sum()}")
+                                            # Tied to the data: typed edits are held by row number, so they must not
+                                            # carry over once a save has added or moved rows.
+                                            if unit.ns else None))
             c_sync_pwd, c_sync, c_dl = st.columns([2, 1, 1])
             with c_sync_pwd: 
                 pwd_sync = st.text_input("Database Write-Access Password", type="password", key=unit.key("pwd_sync"), label_visibility="collapsed", placeholder="Enter Database Master Password to Save Modifications")
@@ -3334,7 +3396,9 @@ def render_med_suite(db_conn, LOCAL_DB_FILE, LOCAL_CONFIG_FILE, AI_MODEL_FILE, s
                                 _upd[CLEANING_KEY] = [d.isoformat() for d in _clean_dates
                                                       if d.isoformat() != _rm]
                                 st.session_state[unit.coef_key] = _upd
-                                save_config(db_conn, _upd, LOCAL_CONFIG_FILE)
+                                if not save_config(db_conn, _upd, LOCAL_CONFIG_FILE):
+                                    st.warning("Removed locally, but the cloud sheet was unreachable.")
+                                    time.sleep(1.5)
                                 st.rerun()
 
                     if not _clean_dates:

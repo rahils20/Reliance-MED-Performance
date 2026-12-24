@@ -62,7 +62,7 @@ RO_AI_MODEL_FILE = "ro_mra_ai_model.pkl"
 # its own copy, which had already drifted (it carried a "Steam_Temp" term the MED suite never used).
 # A stale copy here would be loaded straight into session state as the fallback config and silently
 # feed the wrong predictor set into the live prediction.
-from med_suite import MED_MRA_COEF_DEFAULT, MED_UNITS, MED4
+from med_suite import MED_MRA_COEF_DEFAULT, MED_UNITS, MED4, SAVE_LOCK, merge_session_changes
 MRA_COEF_2014 = MED_MRA_COEF_DEFAULT
 
 RO_MRA_COEF_BASE = {
@@ -94,9 +94,9 @@ def init_db_connection():
     return {"type": "local", "client": None, "spreadsheet": None}
 
 # MED units other than MED-4 keep their data in tabs of their own in the same workbook. MED-4 stays on
-# the first sheet, handled exactly as before.
+# the first sheet.
 UNIT_DATA_TABS = {u.db_file: f"{u.file_prefix}_Data" for u in MED_UNITS.values() if u is not MED4}
-UNIT_CONFIG_FILES = {u.config_file for u in MED_UNITS.values() if u is not MED4}
+UNIT_LOGS_KEYS = {u.db_file: u.logs_key for u in MED_UNITS.values()}
 
 
 def _cloud_expected():
@@ -122,36 +122,57 @@ def load_unit_database(db, target_file):
         return pd.DataFrame(), False
 
 
-def _save_unit_database(db, df, target_file):
-    """Write a unit's data tab. Returns False if the cloud sheet was expected but not updated.
+def _write_tab(ws, rows, old_rows=0, old_cols=0):
+    """Replace a tab's contents in ONE request, blanking whatever the old contents covered beyond that.
 
-    Old rows are blanked and new ones written in a single request, so a dropped connection leaves the
-    previous data in place rather than an empty tab.
+    Clearing first and writing second left the tab empty whenever the second request failed.
     """
-    if db["type"] != "cloud":
-        if _cloud_expected():
-            return False
-        df.to_csv(target_file, index=False)
-        return True
+    n_rows, n_cols = max(len(rows), old_rows), max(len(rows[0]), old_cols)
+    if n_rows > ws.row_count or n_cols > ws.col_count:
+        ws.resize(rows=max(ws.row_count, n_rows + 200), cols=max(ws.col_count, n_cols + 20))
+    rows = [row + [""] * (n_cols - len(row)) for row in rows]
+    ws.update(rows + [[""] * n_cols for _ in range(n_rows - len(rows))])
+
+
+def _sheet_value(v):
+    v = v.item() if hasattr(v, "item") else v
+    return 0 if v is None or (isinstance(v, float) and not np.isfinite(v)) else v
+
+
+def _save_registry(db, df, target_file):
+    """Save a MED registry. Returns False, leaving the stored data as it was, if it did not go through."""
+    logs_key, synced_key = UNIT_LOGS_KEYS[target_file], f"synced:{target_file}"
+    cloud = db["type"] == "cloud"
+    if not cloud and _cloud_expected():
+        init_db_connection.clear()      # reconnect on the next run instead of waiting for the cache to expire
+        return False
     try:
-        title = UNIT_DATA_TABS[target_file]
-        rows = [df.columns.values.tolist()] + df.values.tolist()
-        n_rows, n_cols = len(rows), len(rows[0])
-        try:
-            ws = db["spreadsheet"].worksheet(title)
-            old = ws.get_all_values()
-        except gspread.exceptions.WorksheetNotFound:
-            ws = db["spreadsheet"].add_worksheet(title=title, rows=max(1000, n_rows + 200), cols=max(150, n_cols + 20))
-            old = []
-        if n_rows > ws.row_count or n_cols > ws.col_count:
-            ws.resize(rows=max(ws.row_count, n_rows + 200), cols=max(ws.col_count, n_cols + 20))
-        width = max([n_cols] + [len(row) for row in old])
-        rows = [row + [""] * (width - len(row)) for row in rows]
-        rows += [[""] * width for _ in range(len(old) - len(rows))]
-        ws.update(rows)
-        return True
+        with SAVE_LOCK:
+            stored, ws = pd.DataFrame(), None
+            if cloud:
+                if target_file == LOCAL_DB_FILE:
+                    ws = db["client"]
+                else:
+                    try:
+                        ws = db["spreadsheet"].worksheet(UNIT_DATA_TABS[target_file])
+                    except gspread.exceptions.WorksheetNotFound:
+                        ws = db["spreadsheet"].add_worksheet(title=UNIT_DATA_TABS[target_file], rows=1000, cols=150)
+                stored = pd.DataFrame(ws.get_all_records())
+            elif os.path.exists(target_file):
+                stored = pd.read_csv(target_file)
+            merged = merge_session_changes(st.session_state.get(synced_key), df, stored)
+            values = [[_sheet_value(v) for v in row] for row in merged.astype(object).values.tolist()]
+            if cloud:
+                _write_tab(ws, [merged.columns.tolist()] + values, len(stored) + 1, len(stored.columns))
     except Exception:
         return False
+    st.session_state[logs_key] = merged
+    st.session_state[synced_key] = merged.copy()
+    try:
+        pd.DataFrame(values, columns=merged.columns).to_csv(target_file, index=False)
+    except Exception:
+        return cloud        # the local copy is only a cache when the cloud sheet is in use
+    return True
 
 
 def load_database(db, target_file=LOCAL_DB_FILE):
@@ -175,16 +196,9 @@ def save_database(db, df, target_file=LOCAL_DB_FILE):
         parsed = pd.to_datetime(df['Date'], format='%Y-%m-%d', errors='coerce')
         parsed = parsed.fillna(pd.to_datetime(df['Date'], errors='coerce', dayfirst=True))
         df['Date'] = parsed.dt.strftime('%Y-%m-%d')
-    if target_file in UNIT_DATA_TABS:
-        return _save_unit_database(db, df.astype(object).where(df.notna(), 0), target_file)
+    if target_file in UNIT_LOGS_KEYS:
+        return _save_registry(db, df, target_file)
     df = df.fillna(0)
-    if db["type"] == "cloud" and target_file == LOCAL_DB_FILE:
-        try:
-            db["client"].clear()
-            db["client"].update([df.columns.values.tolist()] + df.values.tolist())
-            df.to_csv(target_file, index=False)
-            return True
-        except: pass
     df.to_csv(target_file, index=False)
     return True
 
@@ -259,10 +273,13 @@ def save_config(db, coef_dict, target_file=LOCAL_CONFIG_FILE):
     revert to the hardcoded factory baseline. Merging keeps both calibrations side by side.
     """
     merged = {}
+    old_rows = 0
     ws = _get_config_tab(db, target_file, create=True)
     if ws is not None:
         try:
-            for row in ws.get_all_records():
+            records = ws.get_all_records()
+            old_rows = len(records) + 1
+            for row in records:
                 key = str(row.get("Parameter", "")).strip()
                 if not key:
                     continue
@@ -272,9 +289,8 @@ def save_config(db, coef_dict, target_file=LOCAL_CONFIG_FILE):
                 except (ValueError, TypeError):
                     merged[key] = raw
         except Exception:
-            if target_file in UNIT_CONFIG_FILES:
-                return False      # cannot merge with what cannot be read; do not replace it
             merged = {}
+            ws = None       # cannot merge with what cannot be read, so do not replace it either
     if not merged and os.path.exists(target_file):
         try:
             with open(target_file, "r") as f:
@@ -288,8 +304,7 @@ def save_config(db, coef_dict, target_file=LOCAL_CONFIG_FILE):
     if ws is not None:
         try:
             rows = [["Parameter", "Value"]] + [[str(k), str(v)] for k, v in merged.items()]
-            ws.clear()
-            ws.update(rows)
+            _write_tab(ws, rows, old_rows, 2)
             saved_to_cloud = True
         except Exception:
             saved_to_cloud = False
@@ -463,7 +478,10 @@ def generate_ro_monthly_report(df_month, month_str, year_str):
     return bio.getvalue()
 
 # GLOBAL DATA LOADERS (Shared across apps)
-if 'daily_logs' not in st.session_state: st.session_state.daily_logs = load_database(db_conn, LOCAL_DB_FILE)
+if 'daily_logs' not in st.session_state:
+    st.session_state.daily_logs = load_database(db_conn, LOCAL_DB_FILE)
+    # What this session last saw stored. Saving compares against it to find what the session changed.
+    st.session_state[f"synced:{LOCAL_DB_FILE}"] = st.session_state.daily_logs.copy()
 if 'ro_daily_logs' not in st.session_state: st.session_state.ro_daily_logs = load_database(db_conn, RO_LOCAL_DB_FILE)
 
 if 'mra_coef' not in st.session_state: st.session_state.mra_coef = load_config(db_conn, LOCAL_CONFIG_FILE, MRA_COEF_2014)
@@ -474,6 +492,7 @@ for _u in MED_UNITS.values():
     if _u.logs_key not in st.session_state:
         _records, _ok = load_unit_database(db_conn, _u.db_file)
         st.session_state[_u.logs_key] = _records
+        st.session_state[f"synced:{_u.db_file}"] = _records.copy()
         st.session_state[f"load_failed:{_u.db_file}"] = not _ok
     if _u.coef_key not in st.session_state:
         st.session_state[_u.coef_key] = load_config(db_conn, _u.config_file, MRA_COEF_2014)
