@@ -7,3 +7,4 @@ xlrd
 python-docx
 gspread>=6
 google-auth
+segno>=1.6

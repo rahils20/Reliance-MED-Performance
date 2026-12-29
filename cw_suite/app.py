@@ -20,13 +20,14 @@ if HERE not in sys.path:
 
 import cw_calc as C                                                                    # noqa: E402
 import cw_import as I                                                                  # noqa: E402
-from cw_report import survey_report                                                    # noqa: E402
+from cw_report import qr_labels, survey_report                                                    # noqa: E402
 from cw_store import StoreError, open_store, settings_from                             # noqa: E402
 
 st.set_page_config(page_title="Cooling Water Management Suite", layout="wide")
 
 BLUE, ORANGE, AQUA, YELLOW, GREY = "#257de0", "#f47230", "#00b894", "#f2a600", "#7A8A99"
-ICON = {C.LOW_FLOW_FOUL: "🔴", C.FOUL: "🔴", C.RESTRICTED: "🟠", C.LOW_UNKNOWN: "🟠", C.THROTTLED: "🟡", C.HIGH: "🔵",
+ICON = {C.LOW_FLOW_FOUL: "🔴", C.FOUL: "🔴", C.RESTRICTED: "🟠", C.OVERLOADED: "🟠", C.LOW_UNKNOWN: "🟠", C.THROTTLED: "🟡",
+        C.DECLINED: "🟡", C.HIGH: "🔵", C.ENOUGH: "🟢",
         C.NO_DESIGN: "⚪", C.NO_DATA: "⚪", C.OUT: "⚪", C.OK: "🟢"}
 # Remarks that report work done, not the far more common ones that recommend it.
 CLEANED = re.compile(r"(clean|m&i|bundle|passivat|hydro.?jet).{0,60}(done|carried out|complete|replaced|place)|"
@@ -76,6 +77,18 @@ def load_all():
     return register, readings, settings, C.evaluate(readings, register, settings)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def latest_all():
+    """The newest state of every exchanger. Worked out once and shared by all pages and users."""
+    reg, _, cfg, ev = load_all()
+    return C.latest(ev, reg, settings=cfg)
+
+
+def latest_for(pool):
+    d = latest_all()
+    return d[d["Exchanger"].isin(pool["Exchanger"])].copy()
+
+
 def save(jobs, message):
     """jobs: (table, rows, options). Reports success only once the store has accepted everything."""
     done = []
@@ -85,11 +98,13 @@ def save(jobs, message):
             done.append(table)
     except StoreError as e:
         load_all.clear()
+        latest_all.clear()
         part = f" ({', '.join(done)} did go through.)" if done else ""
         st.error(f"NOT SAVED: the database could not be updated.{part} Wait a minute and save again before leaving "
                  f"this page. Detail: {e}")
         st.stop()
     load_all.clear()
+    latest_all.clear()
     st.session_state.flash = message
     st.session_state.saves = st.session_state.get("saves", 0) + 1
     st.rerun()
@@ -124,8 +139,9 @@ def status_table(d, height=420):
     show = pd.DataFrame({
         "Exchanger": d["Exchanger"], "Status": d["Status"].map(lambda s: f"{ICON[s]} {s}"),
         "Critical": d["Critical"], "Service": d["Service"], "Unit": d["Unit"], "Tower": d["Tower"],
-        "Surveyed": d["Date"], "Flow m³/h": d["Flow"], "% of design": d["Flow %"], "Velocity m/s": d["Velocity"],
-        "CW rise °C": d["CW Rise"], "UA % of reference": d["UA %"], "Last UA result": d["Last UA %"], "On": d["UA Date"],
+        "Surveyed": d["Date"], "Flow m³/h": d["Flow"], "Ideal m³/h": d["Ideal Flow"], "% of design": d["Flow %"], "Velocity m/s": d["Velocity"],
+        "Flow trend %/yr": d["Flow Trend %/yr"].where(d["Trend p"] < 0.05),
+        "CW rise °C": d["CW Rise"], "UA % of design": d["UA % Design"], "UA % of reference": d["UA %"], "Last UA result": d["Last UA %"], "On": d["UA Date"],
         "Action": d["Action"], "Site remark": d["Remarks"],
     })
     n = st.column_config.NumberColumn
@@ -133,6 +149,9 @@ def status_table(d, height=420):
         "Exchanger": st.column_config.TextColumn(pinned=True),
         "Surveyed": st.column_config.DateColumn(format="DD-MM-YYYY"), "On": st.column_config.DateColumn(format="DD-MM-YYYY"),
         "Flow m³/h": n(format="%.0f"), "% of design": n(format="%.0f%%"), "Velocity m/s": n(format="%.2f"),
+        "Ideal m³/h": n(format="%.0f", help="Water needed for the heat it is removing now, and to keep silt moving."),
+        "Flow trend %/yr": n(format="%+.0f%%", help="Last three years. Shown only where it is unlikely to be chance."),
+        "UA % of design": n(format="%.0f%%"),
         "CW rise °C": n(format="%.1f"), "UA % of reference": n(format="%.0f%%"), "Last UA result": n(format="%.0f%%"),
         "Action": st.column_config.TextColumn(width="large"), "Site remark": st.column_config.TextColumn(width="large")})
 
@@ -155,19 +174,18 @@ def page_overview():
     st.title("Cooling Water Overview")
     need_data(reg)
     pool = filters(reg, "ov")
-    d = C.latest(ev, pool, settings=cfg)
+    d = latest_for(pool)
     if d.empty:
         st.info("No exchangers match these filters.")
         return
     att, crit = d["Status"].isin(C.ATTENTION), d["Critical"].eq("Yes")
-    wb = C.water_balance(d)
     k = st.columns(5)
     k[0].metric("Exchangers", len(d))
     k[1].metric("Need attention", int(att.sum()))
     k[2].metric("Critical, need attention", f"{int((att & crit).sum())} of {int(crit.sum())}")
     k[3].metric("Heat transfer loss", int(d["Status"].isin([C.LOW_FLOW_FOUL, C.FOUL]).sum()),
-                help=f"UA at least {cfg['ua_loss_pct']:.0f}% below the exchanger's own reference, confirmed by the middle of "
-                     "its last three usable readings.")
+                help=f"UA at least {cfg['ua_loss_pct']:.0f}% below design, or below the exchanger's own reference where design "
+                     "temperatures are not known. The loss must be larger than the measurement error.")
     k[4].metric("Overdue for survey", int(d["Overdue"].sum()), help=f"No reading in the last {cfg['stale_days']:.0f} days.")
 
     st.subheader("Exchangers, worst first")
@@ -175,22 +193,57 @@ def page_overview():
                     format_func=lambda s: f"{ICON[s]} {s} ({int((d['Status'] == s).sum())})", label_visibility="collapsed")
     status_table(d[d["Status"].isin(pick)] if pick else d)
 
-    if not wb.empty:
-        st.subheader("Cooling water distribution")
-        st.caption("Latest measured flow of each exchanger against its design. Flow above design on one exchanger is water that "
-                   "could go to one that is short. The readings of a tower are not all from the same day.")
-        long = wb.melt("Tower", ["Above design", "Below design"], var_name="Kind", value_name="m³/h")
-        long["label"] = long["m³/h"].map("{:,.0f}".format)
-        base = alt.Chart(long).encode(
-            y=alt.Y("Tower:N", title=None), yOffset=alt.YOffset("Kind:N", sort=["Above design", "Below design"]),
-            x=alt.X("m³/h:Q", title="m³/h", axis=alt.Axis(grid=True, tickCount=5)),
-            tooltip=["Tower", "Kind", alt.Tooltip("m³/h:Q", format=",.0f")])
-        bars = base.mark_bar(size=13, cornerRadiusEnd=4).encode(color=alt.Color("Kind:N", title=None, legend=alt.Legend(orient="top"),
-                             scale=alt.Scale(domain=["Above design", "Below design"], range=[BLUE, ORANGE])))
-        st.altair_chart((bars + base.mark_text(align="left", dx=5, color="#1B2A38").encode(text="label:N"))
-                        .properties(height=52 * len(wb) + 60), width="stretch")
-        st.dataframe(wb, hide_index=True, width="stretch",
-                     column_config={c: st.column_config.NumberColumn(format="%.0f") for c in wb.columns[2:]})
+
+def two_bars(long, y, kinds, colors, height):
+    long = long.assign(label=long["m³/h"].map("{:,.0f}".format))
+    base = alt.Chart(long).encode(
+        y=alt.Y(f"{y}:N", title=None, sort=None), yOffset=alt.YOffset("Kind:N", sort=kinds),
+        x=alt.X("m³/h:Q", title="m³/h", axis=alt.Axis(grid=True, tickCount=5)),
+        tooltip=[y, "Kind", alt.Tooltip("m³/h:Q", format=",.0f")])
+    bars = base.mark_bar(size=13, cornerRadiusEnd=4).encode(color=alt.Color(
+        "Kind:N", title=None, legend=alt.Legend(orient="top"), scale=alt.Scale(domain=kinds, range=colors)))
+    st.altair_chart((bars + base.mark_text(align="left", dx=5, color="#1B2A38").encode(text="label:N"))
+                    .properties(height=height), width="stretch")
+
+
+def page_flow():
+    reg, _, cfg, ev = load_all()
+    st.title("Flow Balance")
+    need_data(reg)
+    pool = filters(reg, "fb")
+    d = latest_for(pool)
+    wb = C.water_balance(d) if not d.empty else d
+    if wb.empty:
+        st.info("No measured flows for this selection.")
+        return
+    st.write("**Ideal flow** is the larger of two numbers: the water that carries away the heat being removed now within the "
+             "design temperature rise, and the water that keeps silt moving in the tubes.")
+    two_bars(wb.rename(columns={"Surplus": "More than needed", "Short": "Short of need"})
+             .melt("Tower", ["More than needed", "Short of need"], var_name="Kind", value_name="m³/h"),
+             "Tower", ["More than needed", "Short of need"], [BLUE, ORANGE], 52 * len(wb) + 60)
+    st.caption("From each exchanger's latest reading, so not all from one day. Cool-season surveys show more surplus than summer "
+               "will allow.")
+    n = st.column_config.NumberColumn(format="%.0f")
+    st.dataframe(wb, hide_index=True, width="stretch", column_config={c: n for c in wb.columns[2:]})
+    tower = st.selectbox("Tower to balance", wb["Tower"])
+    t = d[(d["Tower"] == tower) & (d["Flow"] > 0) & d["Ideal Flow"].notna()].copy()
+    t["Change m³/h"] = t["Ideal Flow"] - t["Flow"]
+    cols = {"Exchanger": "Exchanger", "Change m³/h": "Change m³/h", "Flow": "Flow", "Ideal Flow": "Ideal", "Critical": "Critical",
+            "Ideal Set By": "Ideal set by", "CW Rise": "CW rise °C", "CWR Valve": "Return valve %", "Date": "Surveyed"}
+    fmt = {"Flow": n, "Ideal": n, "Change m³/h": st.column_config.NumberColumn(format="%+.0f"), "Return valve %": n,
+           "CW rise °C": st.column_config.NumberColumn(format="%.1f"), "Surveyed": st.column_config.DateColumn(format="DD-MM-YYYY")}
+    a, b = st.columns(2)
+    short, extra = t[t["Flow % Ideal"] < 90], t[t["Flow % Ideal"] > 130]
+    with a:
+        st.markdown(f"**Need more water** ({short['Change m³/h'].sum():,.0f} m³/h)")
+        st.dataframe(short.sort_values("Change m³/h", ascending=False)[list(cols)].rename(columns=cols), hide_index=True,
+                     width="stretch", column_config=fmt)
+    with b:
+        st.markdown(f"**Could release water** ({-extra['Change m³/h'].sum():,.0f} m³/h)")
+        st.dataframe(extra.sort_values("Change m³/h")[list(cols)].rename(columns=cols), hide_index=True, width="stretch",
+                     column_config=fmt)
+    st.caption("These are candidates, not instructions. Confirm the CW rise with a second reading, then throttle in steps while "
+               "watching the process outlet. Water released only reaches exchangers on the same header.")
 
 
 def line(df, col, title, color=BLUE, ref=None, ref_label="", events=None, fmt=".0f"):
@@ -223,7 +276,7 @@ def page_exchanger():
     if pool.empty:
         st.info("No exchangers match these filters.")
         return
-    order = C.latest(ev, pool, settings=cfg)
+    order = latest_for(pool)
     names = dict(zip(order["Exchanger"], order["Service"]))
     key = st.selectbox("Exchanger (worst first)", list(names), format_func=lambda k: f"{k}  ·  {names[k]}" if names[k] else k)
     r = order[order["Exchanger"] == key].iloc[0]
@@ -236,23 +289,27 @@ def page_exchanger():
     def f(v, dp=0, u=""):
         return "–" if v != v else f"{v:,.{dp}f}{u}"
     k = st.columns(6)
-    k[0].metric("Flow", f(r["Flow"], 0, " m³/h"), help=f"Design {f(r['Design Flow'], 0)} m³/h")
-    k[1].metric("Of design", f(r["Flow %"], 0, "%"))
-    k[2].metric("Tube velocity", f(r["Velocity"], 2, " m/s"))
-    k[3].metric("CW rise", f(r["CW Rise"], 1, " °C"))
-    k[4].metric("UA of reference", f(r["Last UA %"], 0, "%"),
+    k[0].metric("Flow, m³/h", f(r["Flow"], 0), help=f"Design {f(r['Design Flow'], 0)} m³/h")
+    k[1].metric("Ideal now, m³/h", f(r["Ideal Flow"], 0), help="For the heat being removed at the last survey"
+                + (f"; set by {r['Ideal Set By']}." if r["Ideal Set By"] else "."))
+    k[2].metric("Of design flow", f(r["Flow %"], 0, "%"))
+    k[3].metric("Velocity, m/s", f(r["Velocity"], 2))
+    k[4].metric("CW rise, °C", f(r["CW Rise"], 1))
+    k[5].metric("UA of reference", f(r["Last UA %"], 0, "%"),
                 help="Newest usable result" + (f", from {r['UA Date']:%d-%m-%Y}." if r["UA Date"] == r["UA Date"] else "."))
-    k[5].metric("U", f(r["U"], 0, " W/m²K"), help="Needs the heat transfer area.")
-    st.caption(f"Last surveyed {r['Date']:%d-%m-%Y}. {len(h)} surveys since {h['Date'].min():%Y}."
-               + (f" Data check: {r['Data Issues']}." if r["Data Issues"] else ""))
-    if r["Velocity"] < cfg["min_velocity"]:
-        st.warning(f"Tube velocity is below {cfg['min_velocity']:g} m/s, where silt and biofilm settle.")
-    if h["UA"].notna().sum() == 0:
-        gone = [n for n, c in (("process inlet", "Process In"), ("process outlet", "Process Out"),
-                               ("CW supply", "CWS Temp"), ("CW return", "CWR Temp")) if h[c].notna().sum() == 0]
-        st.info("Heat transfer cannot be calculated: " + (f"{' and '.join(gone)} temperature has never been recorded."
-                if gone else "no survey has all four temperatures passing the checks with a large enough CW rise."))
+    st.caption(f"Last surveyed {r['Date']:%d-%m-%Y}. {len(h)} surveys since {h['Date'].min():%Y}.")
 
+    st.markdown("#### What the readings say")
+    found = C.diagnose(r, cfg)
+    for x in found:
+        with st.container(border=True):
+            st.markdown(f"{ {1: '🔴', 2: '🟠', 3: '🔵'}[x['Level']] } **{x['Finding']}**  \n{x['Evidence']}  \n**Do:** {x['Do']}")
+    if not found:
+        st.write("Nothing unusual in the latest survey." if r["Flow"] > 0 else "The latest survey has no flow reading.")
+    htc_panel(r, f)
+    what_if_panel(r, key)
+
+    st.markdown("#### History")
     # The same remark is often repeated survey after survey; the first one is the event.
     ev_rows = h[h["Remarks"].map(lambda t: bool(CLEANED.search(t)))].drop_duplicates("Remarks")[["Date", "Remarks"]]
     a, b = st.columns(2)
@@ -276,12 +333,159 @@ def page_exchanger():
                    "that date. Hover over a line to read the remark.")
     st.markdown("**Survey history**")
     cols = ["Date", "Flow", "Flow %", "Velocity", "CWS Valve", "CWR Valve", "CWS Temp", "CWR Temp", "Process In", "Process Out",
-            "Duty kW", "LMTD", "UA", "UA %", "U", "Fouling Factor", "Status", "Data Issues", "Remarks"]
+            "Duty kW", "LMTD", "UA", "UA %", "U", "Fouling Factor", "UA Error %", "Load %", "Ideal Flow", "Status", "Data Issues", "Remarks"]
     st.dataframe(h[cols].iloc[::-1], hide_index=True, width="stretch", column_config={
         "Date": st.column_config.DateColumn(format="DD-MM-YYYY"),
-        **{c: st.column_config.NumberColumn(format="%.0f") for c in ("Flow", "Flow %", "Duty kW", "UA", "UA %", "U")},
+        **{c: st.column_config.NumberColumn(format="%.0f") for c in ("Flow", "Flow %", "Duty kW", "UA", "UA %", "U", "UA Error %", "Load %",
+                                                                        "Ideal Flow")},
         **{c: st.column_config.NumberColumn(format="%.2f") for c in ("Velocity", "LMTD")},
         "Fouling Factor": st.column_config.NumberColumn(format="%.6f")})
+
+
+def htc_panel(r, f):
+    st.markdown("#### Heat transfer coefficient (HTC)")
+    if r["U"] > 0:
+        k = st.columns(4)
+        k[0].metric("HTC (U), W/m²K", f(r["U"], 0), help=f"Measurement error is about ±{f(r['UA Error %'], 0)}%.")
+        k[1].metric("Design HTC, W/m²K", f(r["Design UA"] * 1000 / r["Area Used"], 0))
+        k[2].metric("Fouling factor, 10⁻⁴ m²K/W", f(r["Fouling Factor"] * 1e4, 1), help="Against its own reference level.")
+        k[3].metric("Water film only, W/m²K", f(C.water_film_htc(r["Velocity"], r["Tube ID mm"]) if r["Tube ID mm"] > 0 else np.nan, 0),
+                    help="What the cooling water side would allow in clean tubes at this velocity.")
+        st.caption(f"Area {r['Area Used']:,.0f} m², {r['Area Source']}.")
+        return
+    todo = C.htc_blockers(r)
+    st.write("Not available from the latest survey. To get it:")
+    st.markdown("\n".join(f"{i}. {x}" for i, x in enumerate(todo, 1)))
+    if r["UA"] > 0:
+        st.caption(f"UA is {r['UA']:,.0f} kW/K (±{r['UA Error %']:.0f}%), so fouling can already be followed. Only the area is missing.")
+    elif r["UA Estimate"] > 0:
+        hi = f"{r['UA Estimate High']:,.0f}" if r["UA Estimate High"] > 0 else "no upper limit"
+        st.caption(f"Rough estimate only: UA about {r['UA Estimate']:,.0f} kW/K (from {r['UA Estimate Low']:,.0f} to {hi}), assuming the "
+                   f"process enters at its {r['Assumed From']} temperature of {r['Assumed Process In']:.0f} °C, ±5 °C. It is not used "
+                   "to judge fouling.")
+
+
+def what_if_panel(r, key):
+    st.markdown("#### What if?")
+    if not r["UA"] > 0:
+        st.caption("Needs one survey with flow and all four temperatures passing the checks.")
+        return
+    a, b, c = st.columns(3)
+    top = float(max(r["Design Flow"] if r["Design Flow"] > 0 else 0, r["Flow"], r["Ideal Flow"] if r["Ideal Flow"] > 0 else 0) * 1.3)
+    flow = a.slider("Cooling water flow, m³/h", float(r["Flow"] * 0.3), top, float(r["Flow"]), key=f"wf_{key}", format="%.0f")
+    cws = b.slider("CW supply temperature, °C", 20.0, 40.0, float(np.clip(r["CWS Temp"], 20, 40)), 0.5, key=f"wt_{key}", format="%.1f")
+    gain = c.slider("Heat transfer after cleaning, % of now", 50, 200, 100, 5, key=f"wu_{key}")
+    pout, cwr, q = C.what_if(r, flow, r["UA"] * gain / 100, cws)
+    if q != q:
+        st.caption("This combination cannot work: the process would enter colder than the cooling water.")
+        return
+    k = st.columns(3)
+    k[0].metric("Process outlet", f"{pout:.1f} °C", f"{pout - r['Process Out']:+.1f} °C", delta_color="inverse")
+    k[1].metric("CW return", f"{cwr:.1f} °C", f"{cwr - r['CWR Temp']:+.1f} °C", delta_color="inverse")
+    k[2].metric("Heat removed", f"{q:,.0f} kW", f"{(q / r['Duty kW'] - 1) * 100:+.1f}%")
+    curve = pd.DataFrame({"Flow": np.linspace(r["Flow"] * 0.3, top, 40)})
+    curve["Process outlet"] = [C.what_if(r, x, r["UA"] * gain / 100, cws)[0] for x in curve["Flow"]]
+    x, y = alt.X("Flow:Q", title="Cooling water flow, m³/h"), alt.Y("Process outlet:Q", title="Process outlet, °C", scale=alt.Scale(zero=False))
+    tip = [alt.Tooltip("Flow:Q", format=",.0f"), alt.Tooltip("Process outlet:Q", format=".1f")]
+    here = pd.DataFrame({"Flow": [flow], "Process outlet": [pout]})
+    st.altair_chart((alt.Chart(curve).mark_line(color=BLUE, strokeWidth=2).encode(x=x, y=y, tooltip=tip)
+                     + alt.Chart(here).mark_circle(color=ORANGE, size=130, opacity=1).encode(x=x, y=y, tooltip=tip))
+                    .properties(height=220), width="stretch")
+    st.caption("Where the line goes flat, more water no longer helps and cleaning or a colder supply is the answer. Assumes the same "
+               "process stream and no change of phase, so treat condensers as a guide only."
+               + ("" if r["Area Used"] > 0 else " The gain in the water film from extra flow is left out because tube data is missing, "
+                  "so the benefit of more flow is understated."))
+
+
+def page_htc():
+    reg, _, cfg, ev = load_all()
+    st.title("HTC Readiness")
+    need_data(reg)
+    pool = filters(reg, "ht")
+    d = latest_for(pool)
+    if d.empty:
+        st.info("No exchangers match these filters.")
+        return
+    four = d[["Flow", "CWS Temp", "CWR Temp", "Process In", "Process Out"]].notna().all(axis=1)
+    steps = [("Exchangers", len(d)), ("All readings taken", int(four.sum())), ("UA from latest survey", int(d["UA"].notna().sum())),
+             ("Area known", int((d["Area Used"] > 0).sum())), ("HTC from latest survey", int(d["U"].notna().sum()))]
+    for col, (n, v) in zip(st.columns(5), steps):
+        col.metric(n, v)
+    st.write("HTC = heat removed ÷ (area × mean temperature difference). It needs the flow, all four temperatures **from the same "
+             "survey**, and the area. No tube counting is needed: design flow and velocity already give the tubes per pass, so tube "
+             "OD, ID, length and number of passes from the data sheet are enough.")
+    todo = pd.DataFrame({"Exchanger": d["Exchanger"], "Critical": d["Critical"], "HTC W/m²K": d["U"],
+                         "To do": [" • ".join(C.htc_blockers(r)) for r in d.to_dict("records")], "Unit": d["Unit"],
+                         "Service": d["Service"]})
+    todo = todo.sort_values(["Critical", "Unit", "Exchanger"], ascending=[False, True, True])
+    st.dataframe(todo, hide_index=True, width="stretch", height=480, column_config={
+        "HTC W/m²K": st.column_config.NumberColumn(format="%.0f"), "To do": st.column_config.TextColumn(width="large")})
+    st.download_button("Download this list", excel({"HTC to do": todo}), "CW_HTC_to_do.xlsx", XLSX)
+    odd = d[(d["Implied Passes"] > 0) & ((d["Implied Passes"] - d["Implied Passes"].round()).abs() > 0.2)]
+    if not odd.empty:
+        st.warning("Tube count, tube ID, design flow and design velocity do not agree for: " + ", ".join(odd["Exchanger"])
+                   + ". One of them is wrong, or the count is for one shell only. Their area and HTC are doubtful until checked.")
+
+
+def page_round():
+    """One exchanger at a time, for a phone beside the exchanger. A QR label opens it on the right one."""
+    reg, reads, cfg, ev = load_all()
+    st.title("Field Round")
+    need_data(reg)
+    keys = reg["Exchanger"].tolist()
+    asked = st.query_params.get("ex", "")
+    if asked and asked not in keys:
+        st.warning("The label's exchanger is not in the register. Choose it below.")
+    key = st.selectbox("Exchanger", keys, index=keys.index(asked) if asked in keys else None, placeholder="Type or choose a tag",
+                       key=f"round_{asked}")
+    if not key:
+        st.caption("Scan the exchanger's QR label, or choose its tag.")
+    else:
+        part = reg[reg["Exchanger"] == key]
+        today = dt.date.today().strftime("%Y-%m-%d")
+        old = ev[ev["Exchanger"] == key]
+        old = old[old["Date"] < pd.Timestamp(today)]
+        last = old.iloc[-1] if len(old) else None
+        have = reads[(reads["Exchanger"] == key) & (reads["Date"] == today)]
+        st.caption(f"{part.iloc[0]['Service'] or 'No service recorded'} · {part.iloc[0]['Unit']}"
+                   + (f" · last surveyed {last['Date']:%d-%m-%Y}" if last is not None else ""))
+        if len(have):
+            st.info("Already has a reading today. What you enter here updates it; blanks leave it as it is.")
+        row = {"Exchanger": key, "Date": today}
+        saves = st.session_state.get("saves", 0)
+        names = {"Flow": ("CW flow, m³/h", 1e5), "CWS Temp": ("CW supply, °C", 100.0), "CWR Temp": ("CW return, °C", 100.0),
+                 "Process In": ("Process inlet, °C", 600.0), "Process Out": ("Process outlet, °C", 600.0),
+                 "CWS Valve": ("Supply valve, % open", 100.0), "CWR Valve": ("Return valve, % open", 100.0)}
+        for i, (c, (label, high)) in enumerate(names.items()):
+            if i % 2 == 0:                  # a new row for each pair, so a phone keeps the order
+                cols = st.columns(2)
+            before = f"last {last[c]:,.6g}" if last is not None and last[c] == last[c] else "not measured last time"
+            row[c] = cols[i % 2].number_input(label, 0.0, high, None, placeholder=before, key=f"r_{key}_{c}_{saves}")
+        row["Remarks"] = st.text_input("Remark", key=f"r_{key}_rem_{saves}")
+        if any(row[c] is not None for c in names):
+            both = pd.concat([reads[(reads["Exchanger"] == key) & (reads["Date"] != today)], pd.DataFrame([row])], ignore_index=True)
+            now = C.latest(C.evaluate(both, part, cfg), part, settings=cfg).iloc[0]
+            st.markdown(f"### {ICON[now['Status']]} {now['Status']}")
+            if now["Data Issues"]:
+                st.error(f"Check before you leave: {now['Data Issues']}.")
+            if abs(now["Flow Change %"]) > 30:
+                st.warning(f"Flow is {now['Flow Change %']:+.0f}% from the last survey. Repeat the reading to be sure.")
+            gone = [label.split(",")[0] for c, (label, _) in names.items() if row[c] is None and "Valve" not in c]
+            if gone:
+                st.info("Still to measure for a heat transfer result: " + ", ".join(gone) + ".")
+            elif now["UA"] > 0:
+                st.success(f"Complete set. UA {now['UA']:,.0f} kW/K" + (f", HTC {now['U']:,.0f} W/m²K." if now["U"] > 0 else "."))
+            if st.button("Save reading", type="primary", width="stretch"):
+                save([("readings", pd.DataFrame([row]), {})], f"Saved {key}.")
+    with st.expander("Print QR labels"):
+        st.write("Each label opens this page on its exchanger. The app still asks for the password.")
+        unit = st.selectbox("Unit", sorted(reg["Unit"].unique()), key="qr_unit")
+        url = st.text_input("This app's web address", placeholder="https://your-app.streamlit.app")
+        if url and not re.match(r"https?://[^\s/]+", url):
+            st.error("Enter the full address, starting with https://")
+        elif url:
+            some = reg[reg["Unit"] == unit]
+            st.download_button(f"Download {len(some)} labels (Word)", qr_labels(some, url), "CW_QR_labels.docx")
 
 
 def page_entry():
@@ -398,7 +602,8 @@ def page_design():
     b.metric("Heat transfer area known", int(area.sum()))
     c.metric("Complete", int((miss["Still needed"] == "").sum()))
     st.write("Area is only needed for U in W/m²K and the fouling factor. Flow, duty and the UA trend work without it. Give either "
-             "the area, or tube OD, length and count for that exchanger (all shells together).")
+             "the area, or tube OD, ID, length and number of passes from the data sheet. Nobody has to count tubes: design flow and "
+             "design velocity give the number per pass.")
     front = ["Exchanger", "Still needed"]
     st.download_button("Download data collection sheet", excel({"Design data": miss[front + [x for x in C.REGISTER_COLUMNS if x != "Exchanger"]]}),
                        "CW_design_data_to_collect.xlsx", XLSX)
@@ -483,7 +688,10 @@ def page_settings():
     names = {"low_flow_pct": "Low flow, below % of design", "high_flow_pct": "High flow, above % of design",
              "throttled_valve_pct": "Valve counts as throttled below % open", "ua_loss_pct": "Heat transfer loss, UA % below reference",
              "min_cw_dt": "Smallest usable CW rise, °C", "min_velocity": "Minimum tube velocity, m/s",
-             "min_ref_readings": "Readings needed to set a reference", "stale_days": "Survey overdue after, days"}
+             "min_ref_readings": "Readings needed to set a reference", "stale_days": "Survey overdue after, days",
+             "low_load_pct": "Too little heat load to judge fouling, % of design duty", "max_cwr": "Hottest acceptable CW return, °C",
+             "ideal_velocity": "Velocity used for ideal flow, m/s", "typical_rise": "CW rise when design is not known, °C",
+             "flow_error_pct": "Flow meter error, %", "temp_error": "Temperature error, °C"}
     with st.form("settings"):
         cols = st.columns(2)
         new = {k: cols[i % 2].number_input(n, value=float(cfg[k]), min_value=0.0) for i, (k, n) in enumerate(names.items())}
@@ -495,7 +703,16 @@ def page_settings():
 - **LMTD** uses counter-current flow, with no correction for multi-pass exchangers.
 - **UA (kW/K)** = Duty ÷ LMTD. Area does not change, so a falling UA is a falling U. No area is needed.
 - **Reference UA** is the value set in Design Data, or the upper quartile of the exchanger's own usable readings.
-- **Heat transfer loss** needs both the newest UA and the middle of the last three to be below the limit.
+- **Design UA** = design duty ÷ design LMTD, where the design temperatures are known.
+- **Heat transfer loss** is judged against design UA where it is known. Otherwise both the newest UA and the middle of the last
+  three must be below the exchanger's own reference. The loss must also be larger than the measurement error, and readings at
+  low heat load are not used.
+- **Ideal flow** is the larger of the flow that carries today's heat within the design CW rise, and the flow that keeps silt moving.
+- **Area** is the entered value, or π × OD × length × tubes. Tubes per pass come from design flow ÷ design velocity ÷ tube bore.
+- **Water film** uses the Gnielinski correlation at 35 °C.
+- **Flow trend** is a Theil-Sen slope over three years with a Mann-Kendall test.
+- **Whole-unit change** is the median flow change of the unit's exchangers in the same survey. It separates a supply problem from
+  choking in one exchanger.
 - **U** = UA ÷ area, and **fouling factor** = 1/U − 1/U at reference. Only shown where the area is known.
 - **Tube velocity** = design velocity × flow ÷ design flow.
 """)
@@ -506,9 +723,11 @@ def main():
     logo = os.path.join(HERE, "..", "chembond_logo.png")
     if os.path.exists(logo):
         st.sidebar.image(logo, width="stretch")
-    pages = {"Overview": page_overview, "Exchanger": page_exchanger, "Enter Survey": page_entry, "Upload": page_upload,
+    pages = {"Overview": page_overview, "Exchanger": page_exchanger, "Flow Balance": page_flow,
+             "HTC Readiness": page_htc, "Field Round": page_round, "Enter Survey": page_entry, "Upload": page_upload,
              "Design Data": page_design, "Data Checks": page_checks, "Report": page_report, "Settings": page_settings}
-    choice = st.sidebar.radio("Cooling Water Management Suite", list(pages))
+    choice = st.sidebar.radio("Cooling Water Management Suite", list(pages),
+                              index=list(pages).index("Field Round") if "ex" in st.query_params else 0)
     try:
         store = get_store()
         load_all()

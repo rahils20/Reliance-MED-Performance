@@ -24,6 +24,22 @@ Data is then kept in `cw_suite/data/` on that computer (ignored by git).
    The app will not open without a password once it is connected to a sheet.
 4. Open **Upload**: first the survey workbooks, then the critical exchanger list.
 
+## What it works out
+
+- **Ideal flow** for the heat each exchanger is removing now, and which exchangers could release water.
+- **Findings** per exchanger: supply problem or choking, falling flow, heat transfer loss, hot return, low velocity.
+- **HTC (U)** where all four temperatures and the area are known. Tube OD, ID, length and passes are enough for the area.
+- **What if**: process outlet and CW return at another flow, supply temperature or cleanliness.
+
+The formulas and limits are listed on the Settings page.
+
+## Collecting readings
+
+- **Field Round**: one exchanger at a time on a phone, checked before saving. `?ex=TAG` in the address opens that exchanger, and
+  the page prints QR labels that do this. It needs a phone signal and, when online, the app password.
+- **Enter Survey**: a whole unit as a table.
+- **Upload**: the survey workbooks.
+
 ## Files
 
 | File | Purpose |
@@ -32,5 +48,5 @@ Data is then kept in `cw_suite/data/` on that computer (ignored by git).
 | `cw_import.py` | Reads the survey workbooks and the critical list |
 | `cw_calc.py` | All calculations and the status rules |
 | `cw_store.py` | Google Sheet or local file storage |
-| `cw_report.py` | Word report |
+| `cw_report.py` | Word report and QR labels |
 | `tests/` | `python -m pytest cw_suite/tests` (made-up exchangers only) |

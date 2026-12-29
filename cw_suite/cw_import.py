@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from cw_calc import READING_COLUMNS, REGISTER_COLUMNS, tube_area
+from cw_calc import READING_COLUMNS, REGISTER_COLUMNS
 
 _TAG = re.compile(r"(\d{3})-?([A-Z]{1,2})-?(\d+)([A-Z/,&]*)")
 
@@ -266,6 +266,10 @@ def apply_critical_list(register, rows, readings=None):
             note(f"Tube ID {idia:g} mm is not smaller than OD {od:g} mm. Tube sizes were not used.")
         for i in hits:
             reg.at[i, "Critical"] = "Yes"
+            pin = rec["Listed Process In"]
+            if pin == pin and (readings is None or not readings.loc[readings["Exchanger"] == reg.at[i, "Exchanger"],
+                                                                    "Process In"].notna().any()):
+                reg.at[i, "Typical Process In"] = pin      # the surveys never record it here
             if not reg.at[i, "Service"]:
                 reg.at[i, "Service"] = rec["Service"]
             for f in _DESIGN:
@@ -299,18 +303,17 @@ def _compare(rec, key, readings, note):
 
 
 def missing_design(register):
-    """What still has to be collected per exchanger to calculate U and fouling factor."""
-    def blank(v):
-        n = to_number(v)[0]
-        return not n > 0
+    """What still has to be collected per exchanger. Nameplate items only: nobody needs to count tubes."""
+    from cw_calc import with_area
+    reg = with_area(register)
     out = []
-    for r in register.to_dict("records"):
-        need = []
-        geometry = [c for c in ("Tube OD mm", "Tube Length m", "Tube Count") if blank(r[c])]
-        if blank(r["Area m2"]) and (geometry or not tube_area(r["Tube OD mm"], r["Tube Length m"], r["Tube Count"]) > 0):
-            need.append("Area, or " + ", ".join(geometry or ["correct tube data"]))
-        for c in ("Design Flow", "Design Velocity", "Design CWS", "Design CWR", "Design Process In", "Design Process Out"):
-            if blank(r[c]):
-                need.append(c)
+    for r in reg.to_dict("records"):
+        def blank(c):
+            return not to_number(r[c])[0] > 0
+        need = [c for c in ("Design Flow", "Design Velocity", "Design CWS", "Design CWR", "Design Process In", "Design Process Out")
+                if blank(c)]
+        if not r["Area Used"] > 0:
+            size = [c for c in ("Tube OD mm", "Tube ID mm", "Tube Length m", "Tube Passes") if blank(c)]
+            need = ["Area, or " + ", ".join(size or ["correct tube sizes"])] + need
         out.append("; ".join(need))
     return out

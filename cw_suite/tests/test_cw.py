@@ -249,3 +249,99 @@ def test_password(tmp_path, monkeypatch):
     a.text_input[0].set_value("made-up")
     a.button[0].click().run()
     assert a.sidebar.radio and not a.exception
+
+
+DESIGN = {"Design CWS": 30, "Design CWR": 40, "Design Process In": 80, "Design Process Out": 40}
+
+
+def test_area_without_counting_tubes():
+    # 100 m3/h at 1.5 m/s through 20 mm bore is 58.9 tubes a pass
+    a = C.with_area(reg(**{"Tube OD mm": 25, "Tube ID mm": 20, "Tube Length m": 6, "Tube Passes": 2})).iloc[0]
+    tubes = 100 / 3600 / 1.5 / (math.pi / 4 * 0.02 ** 2) * 2
+    assert a["Area Used"] == pytest.approx(math.pi * 0.025 * 6 * tubes) and a["Area Source"] == "from design velocity"
+
+
+def test_design_ua_decides_where_known():
+    good = [full(f"2025-0{m}-01", cwr=41) for m in range(1, 7)]
+    low = [full(f"2025-{m}-01", cwr=36, pin=80, pout=46) for m in (10, 11, 12)]
+    assert C.evaluate(reads(*good, *low), reg()).iloc[-1]["Status"] == C.FOUL
+    easy = {**DESIGN, "Design Process Out": 60}                 # design asks for much less than it can do
+    assert C.evaluate(reads(*good, *low), reg(**easy)).iloc[-1]["Status"] == C.DECLINED
+
+
+def test_low_load_is_not_fouling():
+    rows = [full(f"2025-0{m}-01") for m in range(1, 7)] + [full(f"2025-{m}-01", cwr=33, pout=45) for m in (10, 11, 12)]
+    assert C.evaluate(reads(*rows), reg()).iloc[-1]["Status"] == C.FOUL
+    r = C.evaluate(reads(*rows), reg(**{"Design CWS": 30, "Design CWR": 40})).iloc[-1]
+    assert r["Load %"] == pytest.approx(30) and r["Status"] == C.OK
+
+
+def test_error_of_ua_matches_simulation():
+    r = C.evaluate(reads(full("2026-01-01")), reg()).iloc[0]
+    g = np.random.default_rng(1)
+    n = 40000
+    sim = C._ua(*(pd.Series(x) for x in (100 * (1 + g.normal(0, .05, n)), *(v + g.normal(0, .5, n) for v in (30, 40, 80, 40)))))
+    assert r["UA Error %"] == pytest.approx(np.std(sim) / r["UA"] * 100, rel=0.03)
+
+
+def test_ideal_flow():
+    d = {"Design CWS": 30, "Design CWR": 40}
+    ev = C.evaluate(reads(full("2026-01-01", flow=90, cwr=42), full("2026-02-01", flow=60, cwr=32), full("2026-03-01", flow=60, cwr=40),
+                          full("2026-04-01", flow=100, cws=38, cwr=43, pout=45)), reg(**d))
+    assert ev["Ideal Flow"].tolist() == pytest.approx([108, 100 / 1.5, 100 / 1.5, 100 * 5 / 7])
+    assert ev["Ideal Set By"].tolist() == ["heat load", "minimum velocity", "minimum velocity", "heat load"]
+    shut = C.evaluate(reads(full("2026-01-01", flow=60, cwr=50, **{"CWR Valve": 30})), reg(**d)).iloc[0]
+    assert shut["Status"] == C.OVERLOADED           # throttled, but starved: must not be passed as intentional
+    hot = C.evaluate(reads(full("2026-01-01", flow=90, cwr=44)), reg(**d)).iloc[0]
+    assert hot["Status"] == C.OVERLOADED
+
+
+def test_slow_but_cool_is_not_called_short_for_its_heat():
+    r = C.evaluate(reads(full("2026-01-01", flow=85, cwr=33)), reg(**{"Design Velocity": 0.8})).iloc[0]
+    assert r["Flow % Ideal"] < 90 and r["Status"] == C.OK
+
+
+def test_supply_problem_is_told_from_choking():
+    tags = [f"901-S{i}" for i in range(1, 9)]
+    rg = S.tidy(pd.DataFrame([{"Exchanger": t, "Unit": "U", "Design Flow": 100, "Design Velocity": 1.5} for t in tags]), "register")
+
+    def says(first, others):
+        rd = pd.DataFrame([{"Exchanger": t, "Date": "2026-01-01", "Flow": 100} for t in tags]
+                          + [{"Exchanger": t, "Date": "2026-02-01", "Flow": first if t == "901-S1" else others} for t in tags])
+        la = C.latest(C.evaluate(S.tidy(rd, "readings"), rg), rg)
+        return " ".join(x["Finding"] for x in C.diagnose(la[la["Exchanger"] == "901-S1"].iloc[0]))
+    assert "Choking" in says(70, 100) and "Supply problem" in says(70, 72)
+
+
+def test_trend():
+    dates = pd.date_range("2024-01-01", periods=9, freq="120D")
+    slope, p = C.flow_trend(dates, [100 - 3 * i for i in range(9)])
+    assert slope == pytest.approx(-3 / 120 * 365.25 / 88 * 100, rel=0.01) and p < 0.01
+    assert C.flow_trend(dates, [100, 90, 104, 97, 101, 95, 103, 98, 100])[1] > 0.3
+    assert math.isnan(C.flow_trend(dates[:4], [1, 2, 3, 4])[0])
+
+
+def test_what_if_returns_the_measured_state_and_conserves_heat():
+    rg = reg(**{"Tube OD mm": 25, "Tube ID mm": 20, "Tube Length m": 6, "Tube Passes": 2})
+    r = C.latest(C.evaluate(reads(full("2026-01-01")), rg), rg).iloc[0]
+    assert C.what_if(r, r["Flow"], r["UA"]) == pytest.approx((40, 40, r["Duty kW"]))
+    pout, cwr, q = C.what_if(r, 150, r["UA"])
+    assert pout < 40 and q == pytest.approx(150 * C.KW_PER_M3H_K * (cwr - 30))
+
+
+def test_water_film_against_a_worked_value():
+    # Dittus-Boelter at 1.5 m/s, 20 mm, 35 C gives about 6500 W/m2K; the two agree within 15%
+    re = 994 * 1.5 * 0.02 / 7.19e-4
+    assert C.water_film_htc(1.5, 20) == pytest.approx(0.023 * re ** 0.8 * 4.83 ** 0.4 * 0.622 / 0.02, rel=0.15)
+
+
+def test_estimate_never_sets_a_status():
+    r = C.evaluate(reads(*[full(f"2026-0{m}-01", pin=None) for m in range(1, 7)]), reg(**{"Typical Process In": 80})).iloc[-1]
+    assert math.isnan(r["UA"]) and r["UA Estimate Low"] < r["UA Estimate"] < r["UA Estimate High"] and r["Status"] == C.OK
+
+
+def test_qr_labels():
+    from docx import Document
+    from cw_report import qr_labels
+    d = Document(io.BytesIO(qr_labels(reg(), "https://example.streamlit.app/")))
+    assert "901-S1" in d.tables[0].cell(0, 0).text and len(d.inline_shapes) == 1
