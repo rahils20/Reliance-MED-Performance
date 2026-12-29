@@ -1,0 +1,5 @@
+# Site data never goes into this (public) repository.
+data/
+*.xls
+*.xlsx
+*.csv

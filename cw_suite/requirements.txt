@@ -1,0 +1,9 @@
+streamlit>=1.50
+pandas
+numpy
+altair
+openpyxl
+xlrd
+python-docx
+gspread>=6
+google-auth
